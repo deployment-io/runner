@@ -21,6 +21,10 @@ func TestAskPromptHasNoPlanRules(t *testing.T) {
 	}
 }
 
+// dependentSpecRule is the end of the sentence telling a dependent Task's spec
+// that the start-up bump has already moved it to the library's merged commit.
+const dependentSpecRule = "tells its agent not to edit them, and tells it to stop and say so if the names it needs from the library aren't there."
+
 func TestPlanRulesText(t *testing.T) {
 	n := strconv.Itoa(sessions.MaxPlanTasks)
 	for _, want := range []string{
@@ -30,6 +34,7 @@ func TestPlanRulesText(t *testing.T) {
 		`"when" is always "merge"`,
 		"Only these kinds of library are rebuilt this way; for any other, keep one Task:\n  - Go modules: a repository's go.mod names its module and the modules it requires\n- Keep one Task",
 		"Keep one Task with several repositories for an API and the page or client that reads it",
+		dependentSpecRule,
 		"A message carries a task-spec block or a task-plan block, never both.",
 	} {
 		if !strings.Contains(planRules, want) {
@@ -126,6 +131,9 @@ func TestBuildPlanRules(t *testing.T) {
 	})
 	if !strings.Contains(got, "keep one Task:\n  - Alpha packages: alpha.toml\n  - Beta packages: beta.lock\n- Keep one Task") {
 		t.Errorf("the commit-released ecosystems aren't listed in order:\n%s", got)
+	}
+	if !strings.Contains(got, dependentSpecRule) {
+		t.Errorf("the dependent's spec rule isn't in the text built for other ecosystems:\n%s", got)
 	}
 	if strings.Contains(got, "Registry packages") {
 		t.Error("an ecosystem released by registry must not be listed")
