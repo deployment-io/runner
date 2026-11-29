@@ -188,10 +188,14 @@ type renderedSignIn struct {
 	Backend  string `json:"backend"`
 	SignedIn bool   `json:"signed_in"`
 	// Reason is set when not signed in, SignedOutOnLoad when signed in.
-	Reason          *string                 `json:"reason,omitempty"`
-	SignedOutOnLoad *bool                   `json:"signed_out_on_load,omitempty"`
-	FailedRequests  []renderedFailedRequest `json:"failed_requests"`
-	RefusedCookies  []renderedRefusedCookie `json:"refused_cookies"`
+	Reason          *string `json:"reason,omitempty"`
+	SignedOutOnLoad *bool   `json:"signed_out_on_load,omitempty"`
+	// RateLimited is the runner's: not signed in, and one of the sign-in's
+	// own failed requests, as the image listed them before any cap or
+	// shrink, answered HTTP 429.
+	RateLimited    bool                    `json:"rate_limited,omitempty"`
+	FailedRequests []renderedFailedRequest `json:"failed_requests"`
+	RefusedCookies []renderedRefusedCookie `json:"refused_cookies"`
 }
 
 // renderedRefusedCookie is a cookie the browser refused while signing in.
@@ -201,8 +205,10 @@ type renderedRefusedCookie struct {
 	Reason string `json:"reason"`
 }
 
-// UnmarshalJSON reads the image's sign_in; as and backend are the runner's, so
-// the image can't set them.
+// UnmarshalJSON reads the image's sign_in; as, backend and rate_limited are the
+// runner's, so the image can't set them. rate_limited is read off the failed
+// requests as the image sent them, before capRenderedSignIn or a shrink cuts
+// the list.
 func (s *renderedSignIn) UnmarshalJSON(b []byte) error {
 	var image struct {
 		SignedIn        bool                    `json:"signed_in"`
@@ -219,6 +225,7 @@ func (s *renderedSignIn) UnmarshalJSON(b []byte) error {
 		s.SignedOutOnLoad = &image.SignedOutOnLoad
 	} else {
 		s.Reason = &image.Reason
+		s.RateLimited = slices.ContainsFunc(image.FailedRequests, func(r renderedFailedRequest) bool { return r.Status == 429 })
 	}
 	return nil
 }
@@ -251,10 +258,14 @@ func capRenderedSignIn(s *renderedSignIn) {
 }
 
 // phrase is the message's first part: "signed in as owner", or "not signed in
-// as owner (<reason>)".
+// as owner (<reason>)"; a rate-limited sign-in names the 429 in place of the
+// reason.
 func (s *renderedSignIn) phrase() string {
 	if s.SignedIn {
 		return "signed in as " + s.As
+	}
+	if s.RateLimited {
+		return "not signed in as " + s.As + " (the app answered the sign-in with HTTP 429, rate limited: more checks signed in as this role will fail until the app's limit resets)"
 	}
 	if s.Reason == nil || *s.Reason == "" {
 		return "not signed in as " + s.As
@@ -281,6 +292,8 @@ func (t *verifyPreviewRendered) logSignIn(s *renderedSignIn) {
 	role := logRole(s.As)
 	if s.SignedIn {
 		t.logf("verify_preview_rendered: signed in as %s", role)
+	} else if s.RateLimited {
+		t.logf("verify_preview_rendered: not signed in as %s: the app answered the sign-in with HTTP 429 (rate limited)", role)
 	} else {
 		reason := ""
 		if s.Reason != nil {
