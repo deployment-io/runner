@@ -454,3 +454,96 @@ func TestVerifyRendered_SchemaAndDescriptionMentionAs(t *testing.T) {
 		}
 	}
 }
+
+// rateLimitedCheck runs a check as member whose result's sign_in is signIn and
+// returns the reply's sign_in (as the agent reads it), message, raw reply and logs.
+func rateLimitedCheck(t *testing.T, signIn string) (map[string]any, string, string, string) {
+	t.Helper()
+	fb := &fakeBrowser{outcome: VerifyBrowserOutcome{Result: signInResult(signIn)}}
+	tool, logs := newSignInTool(fb, signInSites())
+	out, err := call(t, tool, `{"url":"`+signInSite+`/","as":"member"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r struct {
+		Message string         `json:"message"`
+		SignIn  map[string]any `json:"sign_in"`
+	}
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.SignIn == nil {
+		t.Fatalf("no sign_in: %s", out)
+	}
+	return r.SignIn, r.Message, out, logs.String()
+}
+
+const (
+	signInReason      = "still on the sign-in form 10 seconds after submitting"
+	rateLimitedPhrase = "not signed in as member (the app answered the sign-in with HTTP 429, rate limited: more checks signed in as this role will fail until the app's limit resets)"
+	rateLimitedLog    = "verify_preview_rendered: not signed in as member: the app answered the sign-in with HTTP 429 (rate limited)\n"
+)
+
+func signInFailedRequest(status int) string {
+	return fmt.Sprintf(`{"url":"https://d222.cloudfront.net/api/session","method":"POST","status":%d,"failure":""}`, status)
+}
+
+func TestVerifyRenderedAs_RateLimitedSignIn(t *testing.T) {
+	s, msg, out, logs := rateLimitedCheck(t, `{"signed_in":false,"reason":"`+signInReason+`","failed_requests":[`+signInFailedRequest(401)+`,`+signInFailedRequest(429)+`],"refused_cookies":[]}`)
+	if s["rate_limited"] != true {
+		t.Errorf("rate_limited = %v: %s", s["rate_limited"], out)
+	}
+	if s["reason"] != signInReason {
+		t.Errorf("reason = %v, want the image's", s["reason"])
+	}
+	if !strings.Contains(msg, rateLimitedPhrase) || strings.Contains(msg, signInReason) {
+		t.Errorf("message = %q", msg)
+	}
+	if !strings.Contains(logs, rateLimitedLog) || strings.Contains(logs, signInReason) {
+		t.Errorf("logs = %q", logs)
+	}
+}
+
+func TestVerifyRenderedAs_RateLimitedCountsA429CutFromTheList(t *testing.T) {
+	var failed []string
+	for i := 0; i < 24; i++ {
+		failed = append(failed, signInFailedRequest(401))
+	}
+	failed = append(failed, signInFailedRequest(429))
+	s, msg, out, logs := rateLimitedCheck(t, `{"signed_in":false,"reason":"`+signInReason+`","failed_requests":[`+strings.Join(failed, ",")+`],"refused_cookies":[]}`)
+	if s["rate_limited"] != true {
+		t.Errorf("rate_limited = %v: %s", s["rate_limited"], out)
+	}
+	if list, _ := s["failed_requests"].([]any); len(list) != renderedMaxFailedRequests || strings.Contains(out, `"status":429`) {
+		t.Errorf("failed_requests: %d, want %d without the 429", len(list), renderedMaxFailedRequests)
+	}
+	if !strings.Contains(msg, rateLimitedPhrase) || !strings.Contains(logs, rateLimitedLog) {
+		t.Errorf("message = %q\nlogs = %q", msg, logs)
+	}
+}
+
+func TestVerifyRenderedAs_NotRateLimited(t *testing.T) {
+	// Only a 401: today's phrase and log line, and the image's rate_limited is ignored.
+	s, msg, out, logs := rateLimitedCheck(t, `{"signed_in":false,"reason":"`+signInReason+`","failed_requests":[`+signInFailedRequest(401)+`],"refused_cookies":[],"rate_limited":true}`)
+	if _, ok := s["rate_limited"]; ok {
+		t.Errorf("a 401 sign-in has rate_limited: %s", out)
+	}
+	if !strings.Contains(msg, "not signed in as member ("+signInReason+")") {
+		t.Errorf("message = %q", msg)
+	}
+	if !strings.Contains(logs, "verify_preview_rendered: not signed in as member: "+signInReason+"\n") || strings.Contains(logs, "429") {
+		t.Errorf("logs = %q", logs)
+	}
+
+	// Signed in, though a request answered 429.
+	s, msg, out, logs = rateLimitedCheck(t, `{"signed_in":true,"signed_out_on_load":false,"failed_requests":[`+signInFailedRequest(429)+`],"refused_cookies":[]}`)
+	if _, ok := s["rate_limited"]; ok {
+		t.Errorf("a signed-in check has rate_limited: %s", out)
+	}
+	if !strings.Contains(msg, "signed in as member;") || strings.Contains(msg, "429") {
+		t.Errorf("message = %q", msg)
+	}
+	if !strings.Contains(logs, "verify_preview_rendered: signed in as member\n") || strings.Contains(logs, "rate limited") {
+		t.Errorf("logs = %q", logs)
+	}
+}
