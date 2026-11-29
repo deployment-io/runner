@@ -20,6 +20,8 @@ type Ecosystem interface {
 	Release() string
 	// Describe is how messages and the dashboard name a module or package ("the Go module github.com/acme/kit").
 	Describe(name string) string
+	// PlanHint is the line the planning prompt lists this ecosystem with: its kind of library and where a repository declares what it provides and requires ("Go modules: a repository's go.mod names its module and the modules it requires").
+	PlanHint() string
 	// ReadManifest reads repoDir's manifest; ok is false when repoDir isn't this ecosystem's.
 	ReadManifest(repoDir string) (m Manifest, ok bool, err error)
 	// Source is the git repository that provides name; ok is false for a name no git repository on a known host provides.

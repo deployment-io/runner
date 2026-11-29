@@ -41,7 +41,8 @@ const (
 // session (its Task's record found), it writes the record under
 // <workDirHost>/context/task and returns askPrompt; otherwise planModePrompt.
 // A record that can't be fetched after taskContextAttempts, or can't be
-// written, logs one line and falls back to planModePrompt — an older
+// written, logs one line and falls back to planModeFallbackPrompt (the planning
+// prompt without planRules: the session may be an Ask session) — an older
 // deployment-server without the RPC lands here too.
 func prepareTaskContext(orgID, jobID, workDirHost string, logsWriter io.Writer) string {
 	reply, err := fetchTaskContext(orgID, jobID)
@@ -52,6 +53,7 @@ func prepareTaskContext(orgID, jobID, workDirHost string, logsWriter io.Writer) 
 	}
 	if err != nil {
 		io.WriteString(logsWriter, fmt.Sprintf("Ask session: couldn't load the Task's record (%s); running as a planning session\n", err))
+		return planModeFallbackPrompt
 	}
 	return planModePrompt
 }
