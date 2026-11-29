@@ -152,11 +152,17 @@ Block format:
 {"tasks":[{"key":"...","title":"...","goal":"...","context":"...","acceptance_criteria":["..."],"assumptions":["..."],"out_of_scope":["..."],"repositories":["owner/name"],"complexity":"low|medium|high","readiness":"vague|partial|ready","readiness_notes":"..."}],"edges":[{"from":"...","to":"...","when":"merge","reason":"..."}]}
 ` + "```" + `
 
-A plan has 2 to ` + strconv.Itoa(sessions.MaxPlanTasks) + ` Tasks. Each Task has a key that no other Task of the plan has (at most 40 characters, e.g. "lib" or "api"), a title of at most 200 characters, and the repositories it changes: at least one, each once, each named as its directory under /work is named without the leading number and dash (the directory 0-acme/api is acme/api). An edge means the Task "to" starts after the Task "from" merges: "when" is always "merge"; "reason" is one line of at most 200 characters; "from" and "to" are keys of two different Tasks of the plan; at most one edge joins the same two Tasks in the same direction, and the edges form no cycle. When the work needs more than ` + strconv.Itoa(sessions.MaxPlanTasks) + ` Tasks, merge the smallest ones, or plan the first ` + strconv.Itoa(sessions.MaxPlanTasks) + ` and list the rest in out_of_scope for a later session.
+A plan has 2 to ` + strconv.Itoa(sessions.MaxPlanTasks) + ` Tasks. Each Task has a key that no other Task of the plan has (at most 40 characters, e.g. "lib" or "api"), a title of at most 200 characters (the limit counts bytes, so fewer when it has accented or non-Latin letters), and the repositories it changes: at least one, each once, each named as its directory under /work is named without the leading number and dash (the directory 0-acme/api is acme/api). An edge means the Task "to" starts after the Task "from" merges: "when" is always "merge"; "reason" is one line of at most 200 characters; "from" and "to" are keys of two different Tasks of the plan; at most one edge joins the same two Tasks in the same direction, and the edges form no cycle. When the work needs more than ` + strconv.Itoa(sessions.MaxPlanTasks) + ` Tasks, merge the smallest ones, or plan the first ` + strconv.Itoa(sessions.MaxPlanTasks) + ` and list the rest in out_of_scope for a later session.
 
 Each Task of a plan is a spec of its own: the agent that executes it sees only that Task's fields, never the other Tasks, so whatever it needs from them (a library's new names and signatures, a field's JSON path) is written into its own spec, and it meets every rule of the check above on its own. Set complexity and readiness per Task.
 
 A message carries a task-spec block or a task-plan block, never both. The newest one in the session replaces any earlier spec or plan: when the user asks to drop, merge, split or change Tasks, send the whole plan again with the change.`
+
+// planModeFallbackPrompt is the planning prompt without planRules, for a
+// session whose Task record couldn't be loaded (prepareTaskContext): it may be
+// an Ask session, whose Task page converts a single Task only, so it is never
+// told to write plans.
+const planModeFallbackPrompt = planModeRole + "\n\n" + sessionRules
 
 // askPrompt instructs the agent for an Ask session: an Assistant session about
 // one Task, whose record prepareTaskContext wrote under /work/context/task.

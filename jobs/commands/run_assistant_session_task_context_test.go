@@ -273,8 +273,8 @@ func TestTaskContext_RPCFailingFallsBackToPlanMode(t *testing.T) {
 	if *calls != taskContextAttempts || taskContextAttempts != 3 {
 		t.Errorf("fetched %d times, want 3", *calls)
 	}
-	if got := readSystemPrompt(t, work); got != planModePrompt {
-		t.Error("a failed fetch must fall back to planModePrompt")
+	if got := readSystemPrompt(t, work); got != planModeFallbackPrompt {
+		t.Error("a failed fetch must fall back to planModeFallbackPrompt")
 	}
 	want := "Ask session: couldn't load the Task's record (rpc: can't find method Sessions.GetTaskContextV1); running as a planning session\n"
 	if log.String() != want {
@@ -282,6 +282,41 @@ func TestTaskContext_RPCFailingFallsBackToPlanMode(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(work, "context", "task")); !os.IsNotExist(err) {
 		t.Error("no record must be written when the fetch failed")
+	}
+}
+
+// A session whose Task record couldn't be loaded may be an Ask session, so its
+// fallback is the planning prompt without planRules: a failed fetch, and a
+// record found but not written.
+func TestTaskContext_FallbackHasNoPlanRules(t *testing.T) {
+	if planModeFallbackPrompt != legacyPlanModePrompt || strings.Contains(planModeFallbackPrompt, "task-plan") {
+		t.Error("planModeFallbackPrompt must be the planning prompt without planRules")
+	}
+	prevGet, prevDelay := getSessionTaskContext, taskContextRetryDelay
+	t.Cleanup(func() { getSessionTaskContext, taskContextRetryDelay = prevGet, prevDelay })
+	taskContextRetryDelay = 0
+
+	getSessionTaskContext = func(string, string) (sessions.GetTaskContextReplyV1, error) {
+		return sessions.GetTaskContextReplyV1{}, errors.New("connection reset")
+	}
+	var log strings.Builder
+	if got := prepareTaskContext("org-1", "job-1", t.TempDir(), &log); got != planModeFallbackPrompt {
+		t.Error("a failed fetch must get planModeFallbackPrompt")
+	}
+
+	getSessionTaskContext = func(string, string) (sessions.GetTaskContextReplyV1, error) {
+		return sessions.GetTaskContextReplyV1{Found: true, Task: sessions.TaskContextV1{ID: "t"}}, nil
+	}
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log.Reset()
+	if got := prepareTaskContext("org-1", "job-1", notADir, &log); got != planModeFallbackPrompt {
+		t.Error("a record that can't be written must get planModeFallbackPrompt")
+	}
+	if !strings.Contains(log.String(), "couldn't load the Task's record") {
+		t.Errorf("log = %q", log.String())
 	}
 }
 
