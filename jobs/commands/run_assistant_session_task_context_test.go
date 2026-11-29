@@ -59,12 +59,12 @@ If investigating or implementing the outcome genuinely needs a repository that i
 {"repositories":[{"name":"org/repo","reason":"one line on why the outcome needs it","confidence":"high|medium|low"}]}
 </repo-suggestion>`
 
-func TestPlanModePromptUnchangedBySplit(t *testing.T) {
-	if planModePrompt != planModeRole+"\n\n"+sessionRules {
-		t.Error("planModePrompt must be planModeRole + blank line + sessionRules")
+func TestPlanModePromptIsLegacyThenPlanRules(t *testing.T) {
+	if planModePrompt != planModeRole+"\n\n"+sessionRules+"\n\n"+planRules {
+		t.Error("planModePrompt must be planModeRole + blank line + sessionRules + blank line + planRules")
 	}
-	if planModePrompt != legacyPlanModePrompt {
-		t.Error("planModePrompt changed")
+	if planModePrompt != legacyPlanModePrompt+"\n\n"+planRules {
+		t.Error("planModePrompt must be the earlier prompt, unchanged, then planRules")
 	}
 	if !strings.HasSuffix(planModeRole, `under a line starting "Verification:".`) ||
 		!strings.HasPrefix(sessionRules, "Each turn, judge what the user is doing") {
@@ -511,7 +511,7 @@ func TestAskRoleDescribesTheDeploy(t *testing.T) {
 	if !strings.Contains(askRole, want) {
 		t.Error("askRole must describe delivery/ and production-qa/ right after the runs")
 	}
-	if askPrompt != askRole+"\n\n"+sessionRules || planModePrompt != legacyPlanModePrompt {
-		t.Error("askPrompt must still end with sessionRules and planModePrompt is unchanged")
+	if askPrompt != askRole+"\n\n"+sessionRules || planModePrompt != legacyPlanModePrompt+"\n\n"+planRules {
+		t.Error("askPrompt must still end with sessionRules and planModePrompt is the earlier prompt then planRules")
 	}
 }

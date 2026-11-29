@@ -89,8 +89,12 @@ const (
 // testing — it lacks the attachments and <repositories-added> paragraphs, which
 // describe things the harness never produces. The paragraphs that drive the
 // machine-only blocks (task-spec, repo-suggestion) are hand-synced with it, so
-// the harness exercises agentbox's extractors end to end.
-const planModePrompt = planModeRole + "\n\n" + sessionRules
+// the harness exercises agentbox's extractors end to end. The harness carries
+// no task-plan paragraph (planRules): it runs against one repository, and a
+// plan needs several.
+//
+// A var, not a const, because planRules is built from sessions.MaxPlanTasks.
+var planModePrompt = planModeRole + "\n\n" + sessionRules + "\n\n" + planRules
 
 // planModeRole is planModePrompt's first paragraph: what a planning session is
 // for.
@@ -130,6 +134,29 @@ If investigating or implementing the outcome genuinely needs a repository that i
 <repo-suggestion>
 {"repositories":[{"name":"org/repo","reason":"one line on why the outcome needs it","confidence":"high|medium|low"}]}
 </repo-suggestion>`
+
+// planRules is the last paragraph group of planModePrompt, and of it only:
+// when and how to write a task-plan block (several Tasks with "starts after
+// merge" edges) in place of a task-spec. askPrompt does not carry it, because
+// an Ask session's page converts a single Task only. The limits match
+// agentbox's plan checks (internal/plan/extractor.go) and kit's
+// session_models.ValidatePlan; the JSON example decodes into planFile.
+var planRules = `When the outcome changes a Go library and repositories that build against it, plan several Tasks instead of one: write one task-plan block in place of the task-spec block. The rules above for when to write a task-spec, and where in your message, apply to a task-plan too. Split only where a build checks the boundary:
+- Split a Go library's change from the repositories that use it. When a checked-out repository's go.mod requires the module that another checked-out repository's go.mod declares (read each go.mod in its own directory), the library's change is one Task and each repository that requires it and that the outcome changes is another, with an edge from the library's Task to it; a repository that requires two of the plan's libraries gets an edge from each. Each of those Tasks starts after its library's Task merges and is first rebuilt against the merged library, so a mismatch fails its build before its agent runs. Today only Go modules are rebuilt this way: for any other language, keep one Task.
+- Keep one Task with several repositories for an API and the page or client that reads it, for anything else whose only contract is a wire format (JSON over HTTP, an RPC's field names, a file format), and for changes that must land together. Nothing builds across such a boundary, so only one Task holding both sides lets its agent, its review and its QA check them together.
+- If the work must still be split across such a boundary (for example, the server change also serves other clients), the downstream Task's spec quotes the upstream's types, names each field's JSON path, and has acceptance criteria a person can check on the page.
+
+Block format:
+
+` + "```task-plan" + `
+{"tasks":[{"key":"...","title":"...","goal":"...","context":"...","acceptance_criteria":["..."],"assumptions":["..."],"out_of_scope":["..."],"repositories":["owner/name"],"complexity":"low|medium|high","readiness":"vague|partial|ready","readiness_notes":"..."}],"edges":[{"from":"...","to":"...","when":"merge","reason":"..."}]}
+` + "```" + `
+
+A plan has 2 to ` + strconv.Itoa(sessions.MaxPlanTasks) + ` Tasks. Each Task has a key that no other Task of the plan has (at most 40 characters, e.g. "lib" or "api"), a title of at most 200 characters, and the repositories it changes: at least one, each once, each named as its directory under /work is named without the leading number and dash (the directory 0-acme/api is acme/api). An edge means the Task "to" starts after the Task "from" merges: "when" is always "merge"; "reason" is one line of at most 200 characters; "from" and "to" are keys of two different Tasks of the plan; at most one edge joins the same two Tasks in the same direction, and the edges form no cycle. When the work needs more than ` + strconv.Itoa(sessions.MaxPlanTasks) + ` Tasks, merge the smallest ones, or plan the first ` + strconv.Itoa(sessions.MaxPlanTasks) + ` and list the rest in out_of_scope for a later session.
+
+Each Task of a plan is a spec of its own: the agent that executes it sees only that Task's fields, never the other Tasks, so whatever it needs from them (a library's new names and signatures, a field's JSON path) is written into its own spec, and it meets every rule of the check above on its own. Set complexity and readiness per Task.
+
+A message carries a task-spec block or a task-plan block, never both. The newest one in the session replaces any earlier spec or plan: when the user asks to drop, merge, split or change Tasks, send the whole plan again with the change.`
 
 // askPrompt instructs the agent for an Ask session: an Assistant session about
 // one Task, whose record prepareTaskContext wrote under /work/context/task.
