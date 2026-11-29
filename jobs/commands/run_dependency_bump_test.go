@@ -96,6 +96,8 @@ func (f *fakeEcosystem) Verify(_ string, private []string) (dependencies.Command
 	return dependencies.Commands{Image: "fake:1", Commands: [][]string{{"fake-verify"}}, Env: []string{"FAKE_PRIVATE=" + strings.Join(private, ",")}, Summary: "fake-verify"}, nil
 }
 
+func (f *fakeEcosystem) PlanHint() string { return "Fake packages: deps.txt" }
+
 func (f *fakeEcosystem) Allowed(path string) bool {
 	return path == "deps.txt" || strings.HasPrefix(path, "vendor/")
 }

@@ -21,6 +21,10 @@ func (goEcosystem) Release() string { return tasks.DependencyReleaseCommit }
 
 func (goEcosystem) Describe(name string) string { return "the Go module " + name }
 
+func (goEcosystem) PlanHint() string {
+	return "Go modules: a repository's go.mod names its module and the modules it requires"
+}
+
 // ReadManifest reads repoDir/go.mod only (no nested modules), as a regular
 // file of at most GoModMaxBytes. Provides is its module path; Requires leaves
 // out every module go.mod replaces, since bumping a replaced module's require
