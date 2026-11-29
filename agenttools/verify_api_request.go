@@ -51,6 +51,10 @@ const (
 	verifyAPIRequestMaxHeaderNameLen  = 100
 	verifyAPIRequestMaxHeaderValueLen = 2000
 	verifyAPIRequestMaxBodyBytes      = 64 * 1024
+	// verifyAPIRequestMaxFilledBodyBytes bounds a body built with fill; body as
+	// written stays within verifyAPIRequestMaxBodyBytes.
+	verifyAPIRequestMaxFilledBodyBytes = 4 * 1024 * 1024
+	verifyAPIRequestMaxFillPartBytes   = 100
 
 	// Result limits.
 	verifyAPIRequestMaxResultBytes        = 16 * 1024
@@ -97,6 +101,17 @@ const verifyAPIRequestInputSchema = `{
       "maxLength": 65536,
       "description": "Optional request body (at most 64 KiB). Not allowed with GET, HEAD or OPTIONS."
     },
+    "fill": {
+      "type": "object",
+      "properties": {
+        "marker": {"type": "string", "minLength": 1, "maxLength": 100, "description": "Text in body to replace; it must appear in body exactly once."},
+        "text": {"type": "string", "minLength": 1, "maxLength": 100, "description": "What to repeat in its place."},
+        "count": {"type": "integer", "minimum": 1, "maximum": 4194304, "description": "How many times to repeat text."}
+      },
+      "required": ["marker", "text", "count"],
+      "additionalProperties": false,
+      "description": "Optional: build a large body without writing it out. The marker in body is replaced by text repeated count times, as is (nothing is escaped), and the result is what is sent. body itself stays at most 64 KiB; the filled body may be up to 4 MiB."
+    },
     "timeout_seconds": {
       "type": "integer",
       "minimum": 1,
@@ -113,7 +128,11 @@ const verifyAPIRequestInputSchema = `{
 
 const verifyAPIRequestDescription = "Send one HTTP request to a backend preview and return the response: status, headers " +
 	"(canonical names, several values joined with \", \") and the start of the body. Use it to check how an API answers — " +
-	"any method, with headers or a body. Runs on the runner, so it works even though your sandbox can't reach the preview.\n\n" +
+	"any method, with headers or a body. Runs on the runner, so it works even though your sandbox can't reach the preview. " +
+	"To send a large body (for example to test a size limit), don't write it out: put a marker in body and pass fill " +
+	"(the filled body may be up to 4 MiB), e.g. body {\"description\":\"FILL\"} with fill " +
+	"{\"marker\":\"FILL\",\"text\":\"a\",\"count\":50000} sends a 50,000-character description; " +
+	"request_body_bytes in the result is the size sent.\n\n" +
 	"Only a backend preview this Task deployed is accepted: url is its URL plus the path (https, default port). " +
 	"Redirects are NOT followed: a redirect comes back as it is, with its status and Location header. One request per " +
 	"call, no retries. The tool adds no Content-Type: pass it in headers (e.g. application/json for a JSON body).\n\n" +
@@ -134,13 +153,23 @@ const verifyAPIRequestDescription = "Send one HTTP request to a backend preview 
 	"run — every call counts, including errors."
 
 type verifyAPIRequestArgs struct {
-	Method         string            `json:"method"`
-	URL            string            `json:"url"`
-	Headers        map[string]string `json:"headers"`
-	Body           *string           `json:"body"`
-	TimeoutSeconds *int              `json:"timeout_seconds"`
+	Method  string            `json:"method"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+	Body    *string           `json:"body"`
+	// Fill, when set, has parseVerifyAPIRequestArgs replace its marker in Body.
+	Fill           *verifyAPIRequestFill `json:"fill"`
+	TimeoutSeconds *int                  `json:"timeout_seconds"`
 	// As is a role signed in with verify_api_sign_in; "" sends no session.
 	As string `json:"as"`
+}
+
+// verifyAPIRequestFill builds a large body: Marker in the body is replaced by
+// Text repeated Count times.
+type verifyAPIRequestFill struct {
+	Marker string `json:"marker"`
+	Text   string `json:"text"`
+	Count  int    `json:"count"`
 }
 
 // verifyAPIRequestResult is the JSON the agent receives.
@@ -156,6 +185,8 @@ type verifyAPIRequestResult struct {
 	BodyTruncated    bool              `json:"body_truncated,omitempty"`
 	BodyReadError    string            `json:"body_read_error,omitempty"`
 	ElapsedMS        int64             `json:"elapsed_ms"`
+	// RequestBodyBytes is the size of the body sent (after fill).
+	RequestBodyBytes int `json:"request_body_bytes,omitempty"`
 }
 
 // verifyAPIRequest is the tool's per-agent-run state.
@@ -233,6 +264,9 @@ func (t *verifyAPIRequest) handle(ctx context.Context, rawArgs json.RawMessage) 
 		timeout = time.Duration(*args.TimeoutSeconds) * time.Second
 	}
 	res := sendAPIRequest(ctx, args, timeout, t.sessions, seen)
+	if args.Body != nil {
+		res.RequestBodyBytes = len(*args.Body)
+	}
 	if res.Status == 0 {
 		t.logf("verify_api_request: %s %s → no answer (%s)", args.Method, where, strings.TrimPrefix(res.Error, verifyAPIRequestNoAnswerMessagePrefix))
 	} else {
@@ -312,10 +346,50 @@ func parseVerifyAPIRequestArgs(rawArgs json.RawMessage) (verifyAPIRequestArgs, e
 			return args, fmt.Errorf("body is %d bytes, at most %d allowed", len(*args.Body), verifyAPIRequestMaxBodyBytes)
 		}
 	}
+	if args.Fill != nil {
+		if err := applyAPIRequestFill(&args); err != nil {
+			return args, err
+		}
+	}
 	if args.TimeoutSeconds != nil && (*args.TimeoutSeconds < verifyAPIRequestMinTimeoutSeconds || *args.TimeoutSeconds > verifyAPIRequestMaxTimeoutSeconds) {
 		return args, fmt.Errorf("timeout_seconds must be between %d and %d, got %d", verifyAPIRequestMinTimeoutSeconds, verifyAPIRequestMaxTimeoutSeconds, *args.TimeoutSeconds)
 	}
 	return args, nil
+}
+
+// applyAPIRequestFill checks args.Fill and replaces its marker in args.Body
+// (already checked as written) by its text repeated, refusing a filled body over
+// verifyAPIRequestMaxFilledBodyBytes before building it.
+func applyAPIRequestFill(args *verifyAPIRequestArgs) error {
+	fill := args.Fill
+	if args.Body == nil || *args.Body == "" {
+		return errors.New("fill needs a body that contains its marker")
+	}
+	if fill.Marker == "" || fill.Text == "" || len(fill.Marker) > verifyAPIRequestMaxFillPartBytes || len(fill.Text) > verifyAPIRequestMaxFillPartBytes {
+		return fmt.Errorf("fill.marker and fill.text must each be 1 to %d bytes", verifyAPIRequestMaxFillPartBytes)
+	}
+	if fill.Count < 1 || fill.Count > verifyAPIRequestMaxFilledBodyBytes {
+		return fmt.Errorf("fill.count must be between 1 and %d, got %d", verifyAPIRequestMaxFilledBodyBytes, fill.Count)
+	}
+	body := *args.Body
+	if n := strings.Count(body, fill.Marker); n != 1 {
+		return fmt.Errorf("fill.marker must appear exactly once in body, found %d", n)
+	}
+	size := len(body) - len(fill.Marker) + len(fill.Text)*fill.Count
+	if size > verifyAPIRequestMaxFilledBodyBytes {
+		return fmt.Errorf("the filled body would be %d bytes, at most %d allowed", size, verifyAPIRequestMaxFilledBodyBytes)
+	}
+	i := strings.Index(body, fill.Marker)
+	var b strings.Builder
+	b.Grow(size)
+	b.WriteString(body[:i])
+	for j := 0; j < fill.Count; j++ {
+		b.WriteString(fill.Text)
+	}
+	b.WriteString(body[i+len(fill.Marker):])
+	filled := b.String()
+	args.Body = &filled
+	return nil
 }
 
 // checkAPIRequestHeaders checks the request headers against the tool's limits and
