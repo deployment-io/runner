@@ -110,6 +110,12 @@ func (f *fakeEcosystem) Allowed(path string) bool {
 	return path == "deps.txt" || strings.HasPrefix(path, "vendor/")
 }
 
+func (f *fakeEcosystem) LinkNeeds(string) string { return "" }
+
+func (f *fakeEcosystem) Link(string, []dependencies.Link) (dependencies.Commands, error) {
+	return dependencies.Commands{}, errors.New("the fake ecosystem doesn't link")
+}
+
 // --- a fake docker ---------------------------------------------------------------
 
 // fakeBumpDocker records the containers it's asked for and runs their

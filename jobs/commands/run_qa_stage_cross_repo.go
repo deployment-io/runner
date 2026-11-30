@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/deployment-io/deployment-runner/agenttools"
+	"github.com/deployment-io/deployment-runner/jobs/commands/dependencies"
 	"github.com/deployment-io/deployment-runner/jobs/resources"
 	"github.com/deployment-io/deployment-runner/utils/reclaim"
 	"github.com/moby/moby/api/types/container"
@@ -22,55 +23,34 @@ import (
 //
 // A backend B that uses a library another changed repository of the Task holds
 // would build its preview against the version its manifest pins, not this
-// Task's change. When B qualifies (crossRepoLinker.Qualifies), the gate keeps it
-// and records its dependencies; on every deploy of B's preview in a QA round,
-// B's build copy is pointed at copies of those dependencies' build sources and
-// re-vendored offline in a one-off container (prepareCrossRepoBuild), and the
-// image is built from it as usual. Nothing leaves the build copy: the Task's
-// trees, the pull request and production are untouched.
+// Task's change. When B's ecosystem can link it (dependencies.Ecosystem's
+// LinkNeeds), the gate keeps it and records its dependencies; on every deploy
+// of B's preview in a QA round, copies of those dependencies' build sources
+// are placed in B's build copy and the ecosystem's Link commands run there
+// offline in a one-off container (prepareCrossRepoBuild), and the image is
+// built from it as usual. Nothing leaves the build copy: the Task's trees, the
+// pull request and production are untouched.
 //
-// The language-specific parts sit behind crossRepoLinker; everything here is
-// generic.
-
-// crossRepoLinker is one language's cross-repository dependency handling.
-type crossRepoLinker interface {
-	// Detect is backendDir's dependencies on the changed repositories other
-	// than itself, in work-dir order; none when it has none this linker knows.
-	Detect(backendDir string, changed []string) []crossRepoDependency
-	// Qualifies reports whether QA can build backendDir against the Task's
-	// change; when it can't, why is the condition it needs ("… only when <why>").
-	Qualifies(backendDir string) (ok bool, why string)
-	// CheckService is why the planned service can't be built against the
-	// change, or "": buildDir is the build copy and serviceDir the service's
-	// directory in it. It runs before anything is prepared.
-	CheckService(buildDir, serviceDir string) string
-	// Prepare is what runs in buildDir so it builds against deps, the k-th of
-	// them at crossRepoReplaceDir(k) in it.
-	Prepare(buildDir string, deps []crossRepoDependency) (crossRepoCommands, error)
-}
+// The ecosystem-specific parts are the adapters of package dependencies;
+// everything here is generic.
 
 // crossRepoDependency is a backend's dependency on a changed repository.
 type crossRepoDependency struct {
-	// dir is the dependency's work-dir name; name what the backend uses of it
-	// (a Go module path); description how messages name it ("the Go module <name>").
-	dir, name, description string
-}
-
-// crossRepoCommands is what a linker runs in a build copy: commands in order,
-// in a container of image with env. summary names them for the Step log
-// ("go mod vendor").
-type crossRepoCommands struct {
-	image    string
-	commands [][]string
-	env      []string
-	summary  string
+	// dir is the dependency's work-dir name.
+	dir string
+	// names is every name dir provides that the backend requires, in
+	// Provides' order.
+	names []string
+	// description is how messages name it: each name's Describe, joined with
+	// " and ".
+	description string
 }
 
 // linkedBackend is a backend the gate kept that builds against the Task's
 // change of its dependencies, in work-dir order.
 type linkedBackend struct {
 	backendDir   string
-	linker       crossRepoLinker
+	ecosystem    dependencies.Ecosystem
 	dependencies []crossRepoDependency
 }
 
@@ -83,24 +63,67 @@ func (b linkedBackend) dependencyNames() string {
 	return strings.Join(names, " and ")
 }
 
-// crossRepoLinkers are the linkers the gate tries, in order; the first whose
-// Detect finds a dependency is the backend's.
-func (s *qaStage) crossRepoLinkers() []crossRepoLinker {
-	if s.linkers != nil {
-		return s.linkers
-	}
-	return []crossRepoLinker{goCrossRepoLinker{stage: s}}
-}
-
-// detectCrossRepo is backendDir's linker and dependencies on changed
-// repositories; no dependencies when no linker finds one.
-func (s *qaStage) detectCrossRepo(backendDir string, changed []string) (crossRepoLinker, []crossRepoDependency) {
-	for _, linker := range s.crossRepoLinkers() {
-		if deps := linker.Detect(backendDir, changed); len(deps) > 0 {
-			return linker, deps
+// detectCrossRepo is the first registered ecosystem in which backendDir
+// depends on changed repositories, with those dependencies in work-dir order;
+// no dependencies when it has none. Only manifests at the repositories' roots
+// are read. A name counts as required when the backend's manifest requires or
+// overrides it. A repository isn't its own dependency, and one that isn't in
+// the ecosystem is skipped. A manifest that can't be read is logged and never
+// counts as a dependency.
+func (s *qaStage) detectCrossRepo(backendDir string, changed []string) (dependencies.Ecosystem, []crossRepoDependency) {
+	for _, e := range dependencies.Registered() {
+		backend, ok := s.readCrossRepoManifest(e, backendDir)
+		if !ok {
+			continue
+		}
+		required := map[string]bool{}
+		for name := range backend.Requires {
+			required[name] = true
+		}
+		for _, name := range backend.Overridden {
+			required[name] = true
+		}
+		if len(required) == 0 {
+			continue
+		}
+		var deps []crossRepoDependency
+		for _, dir := range changed {
+			if dir == backendDir {
+				continue
+			}
+			m, ok := s.readCrossRepoManifest(e, dir)
+			if !ok {
+				continue
+			}
+			d := crossRepoDependency{dir: dir}
+			var described []string
+			for _, name := range m.Provides {
+				if required[name] {
+					d.names = append(d.names, name)
+					described = append(described, e.Describe(name))
+				}
+			}
+			if len(d.names) > 0 {
+				d.description = strings.Join(described, " and ")
+				deps = append(deps, d)
+			}
+		}
+		if len(deps) > 0 {
+			return e, deps
 		}
 	}
 	return nil, nil
+}
+
+// readCrossRepoManifest reads dir's manifest in e at its root; ok is false
+// when dir isn't in e or its manifest can't be read (logged).
+func (s *qaStage) readCrossRepoManifest(e dependencies.Ecosystem, dir string) (dependencies.Manifest, bool) {
+	m, ok, err := e.ReadManifest(filepath.Join(s.workDirHost, dir))
+	if err != nil {
+		io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: %s: %s — not checking it for libraries this Task changes\n", dir, err))
+		return dependencies.Manifest{}, false
+	}
+	return m, ok
 }
 
 // crossRepoReplaceRoot is where, in a build copy, the dependencies' build
@@ -141,8 +164,9 @@ func (s *qaStage) crossRepoPrepareBuild(label string, b linkedBackend, mergeResu
 }
 
 // prepareCrossRepoBuild prepares the backend's build copy buildDir: it checks
-// the planned service, asks the linker what to run, puts each dependency's
-// build source at crossRepoReplaceDir(k) and runs the linker's commands in a
+// the planned service is at the repository root (every adapter reads the
+// manifest there), puts each dependency's build source at
+// crossRepoReplaceDir(k), asks the ecosystem what to run and runs it in a
 // container. Every failure is "couldn't build <B> against this Task's
 // <dependencies>: <reason>".
 func (s *qaStage) prepareCrossRepoBuild(ctx context.Context, round crossRepoRound, buildDir, serviceDir string) error {
@@ -150,18 +174,9 @@ func (s *qaStage) prepareCrossRepoBuild(ctx context.Context, round crossRepoRoun
 	fail := func(reason string) error {
 		return fmt.Errorf("couldn't build %s against this Task's %s: %s", b.backendDir, b.dependencyNames(), reason)
 	}
-	if why := b.linker.CheckService(buildDir, serviceDir); why != "" {
-		return fail(why)
+	if filepath.Clean(buildDir) != filepath.Clean(serviceDir) {
+		return fail("its service's root directory isn't the repository root")
 	}
-	commands, err := b.linker.Prepare(buildDir, b.dependencies)
-	if err != nil {
-		return fail(err.Error())
-	}
-	described := make([]string, 0, len(b.dependencies))
-	for _, d := range b.dependencies {
-		described = append(described, fmt.Sprintf("%s (%s)", d.dir, d.name))
-	}
-	io.WriteString(s.logsWriter, fmt.Sprintf("%s: building %s's preview against this Task's %s — %s in the preview's build copy only\n", round.label, b.backendDir, strings.Join(described, " and "), commands.summary))
 	exists := s.cacheExists
 	if exists == nil {
 		exists = cacheVolumeExists
@@ -170,11 +185,22 @@ func (s *qaStage) prepareCrossRepoBuild(ctx context.Context, round crossRepoRoun
 	if !exists(volume) {
 		return fail("the Step's dependency cache is gone")
 	}
+	var links []dependencies.Link
+	described := make([]string, 0, len(b.dependencies))
 	for k, d := range b.dependencies {
 		if err := s.placeCrossRepoSource(ctx, round.mergeResult, d.dir, buildDir, k); err != nil {
 			return fail(fmt.Sprintf("couldn't make %s's build source: %s", d.dir, err))
 		}
+		for _, name := range d.names {
+			links = append(links, dependencies.Link{Name: name, Dir: crossRepoReplaceDir(k)})
+		}
+		described = append(described, fmt.Sprintf("%s (%s)", d.dir, strings.Join(d.names, ", ")))
 	}
+	commands, err := b.ecosystem.Link(buildDir, links)
+	if err != nil {
+		return fail(err.Error())
+	}
+	io.WriteString(s.logsWriter, fmt.Sprintf("%s: building %s's preview against this Task's %s — %s in the preview's build copy only\n", round.label, b.backendDir, strings.Join(described, " and "), commands.Summary))
 	tail := &tailWriter{max: crossRepoOutputMax}
 	out := io.MultiWriter(&buildLogWriter{w: s.logsWriter}, tail)
 	spec := crossRepoContainerSpec{commands: commands, buildDir: buildDir, cacheVolume: volume}
@@ -287,9 +313,10 @@ func lastLines(text string, n int) string {
 	return strings.TrimRight(strings.Join(lines, "\n"), "\n")
 }
 
-// crossRepoContainerSpec is one run of a linker's commands in a build copy.
+// crossRepoContainerSpec is one run of an ecosystem's Link commands in a
+// build copy.
 type crossRepoContainerSpec struct {
-	commands    crossRepoCommands
+	commands    dependencies.Commands
 	buildDir    string
 	cacheVolume string
 }
@@ -301,18 +328,18 @@ const (
 	crossRepoCacheMount = "/cache"
 )
 
-// containerConfig is the container spec runs in: the linker's image and env, as
+// containerConfig is the container spec runs in: the commands' image and env, as
 // root in the build copy (read-write) with the Step's dependency cache
 // read-only, no network, and the static-site build container's limits,
 // cloud-metadata pins and reclaim labels.
 func (spec crossRepoContainerSpec) containerConfig() (*container.Config, *container.HostConfig) {
 	memoryBytes, nanoCPUs := resources.LimitsForStaticSiteBuild()
 	return &container.Config{
-		Image:      spec.commands.image,
+		Image:      spec.commands.Image,
 		Cmd:        []string{"tail", "-f", "/dev/null"},
 		User:       "root",
 		WorkingDir: crossRepoBuildMount,
-		Env:        append([]string{}, spec.commands.env...),
+		Env:        append([]string{}, spec.commands.Env...),
 		Labels:     reclaim.Labels(reclaim.PurposeStaticSiteBuild),
 	}, &container.HostConfig{
 		NetworkMode: "none",
@@ -356,7 +383,7 @@ func defaultCrossRepoDocker() *crossRepoDocker {
 // The container is removed in every case.
 func (d *crossRepoDocker) run(ctx context.Context, spec crossRepoContainerSpec, out io.Writer) error {
 	cfg, hostCfg := spec.containerConfig()
-	return d.runContainer(ctx, cfg, hostCfg, spec.commands.commands, out)
+	return d.runContainer(ctx, cfg, hostCfg, spec.commands.Commands, out)
 }
 
 // runContainer pulls cfg's image, starts a container of cfg and hostCfg and

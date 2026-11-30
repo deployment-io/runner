@@ -4,8 +4,10 @@
 //
 // Everything ecosystem-specific lives here, and the package is pure: it reads
 // files and returns commands, and never runs docker, git or an RPC. The
-// RunDependencyBump command and the graph recorded after every Task Step
-// (jobs/commands) only call Lookup, Registered and the Ecosystem interface.
+// RunDependencyBump command, the graph recorded after every Task Step and
+// QA's previews, which build a backend against a library the same Task
+// changes (jobs/commands), only call Lookup, Registered and the Ecosystem
+// interface.
 //
 // Adding an ecosystem is a new file implementing Ecosystem, its fixtures, and
 // one line in registry. Nothing outside this package changes, nor kit,
@@ -39,6 +41,25 @@ type Ecosystem interface {
 	Verify(repoDir string, private []string) (Commands, error)
 	// Allowed reports whether a changed path (slash-separated, relative to the repository root) may be part of a bump.
 	Allowed(path string) bool
+	// LinkNeeds is what repoDir needs before Link can work on it, worded to
+	// follow "only when" ("it vendors its dependencies"); "" when it needs
+	// nothing.
+	LinkNeeds(repoDir string) string
+	// Link is what runs in repoDir (mounted at /src), with no network and the
+	// Step's dependency cache read-only at /cache, so that repoDir builds with
+	// each link's directory instead of the version its manifest pins. Every
+	// link's directory is already in repoDir when it's called, so an adapter
+	// can look inside it; those files are untrusted, as a manifest's are: it
+	// reads them with ReadBoundedRegularFile and never follows a symlink.
+	Link(repoDir string, links []Link) (Commands, error)
+}
+
+// Link is a local copy of a library to build with. Name is what the dependent
+// requires; Dir is slash-separated, relative to the dependent's repository
+// root. Two Links can have the same Dir.
+type Link struct {
+	Name string
+	Dir  string
 }
 
 // Manifest is what a repository provides and requires in one ecosystem.
@@ -46,6 +67,9 @@ type Manifest struct {
 	Provides []string
 	// Requires is name → the version pinned now.
 	Requires map[string]string
+	// Overridden is every required name whose version the manifest
+	// overrides, sorted; nil when there are none. Requires leaves these out.
+	Overridden []string
 }
 
 // Bump is one dependency to point at a merged commit.

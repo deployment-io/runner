@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +18,7 @@ import (
 	"github.com/deployment-io/deployment-runner-kit/task_previews"
 	"github.com/deployment-io/deployment-runner-kit/tasks"
 	"github.com/deployment-io/deployment-runner/agenttools"
+	"github.com/deployment-io/deployment-runner/jobs/commands/dependencies"
 	commandUtils "github.com/deployment-io/deployment-runner/jobs/commands/utils"
 	"github.com/deployment-io/deployment-runner/jobs/resources"
 	"github.com/deployment-io/deployment-runner/utils/reclaim"
@@ -104,7 +106,7 @@ func linkedDirs(linked []linkedBackend) []string {
 	for _, b := range linked {
 		var deps []string
 		for _, d := range b.dependencies {
-			deps = append(deps, d.dir+"="+d.name+"|"+d.description)
+			deps = append(deps, d.dir+"="+strings.Join(d.names, ",")+"|"+d.description)
 		}
 		out = append(out, b.backendDir+": "+strings.Join(deps, ", "))
 	}
@@ -230,40 +232,53 @@ func TestQAGateCrossRepoUnchangedDependencyAndOlderPath(t *testing.T) {
 		if g.backends != nil || g.linked != nil || g.dropped != nil || g.status != tasks.QAStatusSkipped || g.reason != wantReason {
 			t.Errorf("gate = %+v", g)
 		}
-		wantLog := "QA stage: leaving " + crossApp + "'s backend preview out — it uses the Go module github.com/deployment-io/kit from " + crossKit + ", which this Task also changes, and a preview builds against the version in its go.mod; QA can check it once that change is released\n"
+		wantLog := "QA stage: leaving " + crossApp + "'s backend preview out — it uses the Go module github.com/deployment-io/kit from " + crossKit + ", which this Task also changes, and a preview builds against the version its manifest pins; QA can check it once that change is released\n"
 		if !strings.Contains(logs.String(), wantLog) {
 			t.Errorf("log:\n%s", logs.String())
 		}
 	})
 }
 
-// --- the Go version ------------------------------------------------------------
-
-func TestGoBuildVersion(t *testing.T) {
-	for _, tc := range []struct {
-		goMod string
-		want  string
-		ok    bool
-	}{
-		{"module a\n\ngo 1.27\n", "1.27", true},
-		{"module a\n\ngo 1.27.1\n", "1.27.1", true},
-		{"module a\n\ngo 1.26\ntoolchain go1.27.3\n", "1.27.3", true},
-		{"module a\n\ngo 1.26 // the floor\ntoolchain go1.27\n", "1.27", true},
-		{"module a\n\ngo 1.26\ntoolchain default\n", "1.26", true},
-		{"module a\n\ngo 1.26\ntoolchain go1.27rc1\n", "1.26", true},
-		{"module a\n\ngo 1.27rc1\n", "", false},
-		{"module a\n\ngo 1.27-beta\n", "", false},
-		{"module a\n\ngo 1\n", "", false},
-		{"module a\n\ngo 1.27.1.2\n", "", false},
-		{"module a\n\ngo v1.27\n", "", false},
-		{"module a\n\ngo 1.27; rm -rf /\n", "", false},
-		{"module a\n", "", false},
-		{"module a\nreplace (\n\tgo 1.27\n)\n", "", false},
+// A backend whose go.mod replaces the changed library, with another version of
+// it or with a local path, still uses it: linked when it vendors, left out
+// with the usual reason when it doesn't.
+func TestQAGateLinksABackendThatReplacesTheChangedLibrary(t *testing.T) {
+	for _, replace := range []string{
+		"replace github.com/deployment-io/kit v1.4.0 => github.com/deployment-io/kit v1.3.0\n",
+		"replace github.com/deployment-io/kit => ../kit\n",
 	} {
-		got, ok := goBuildVersion([]byte(tc.goMod))
-		if got != tc.want || ok != tc.ok {
-			t.Errorf("goBuildVersion(%q) = %q %v, want %q %v", tc.goMod, got, ok, tc.want, tc.ok)
-		}
+		goMod := crossAppGoMod + "\n" + replace
+		t.Run(replace+"vendored", func(t *testing.T) {
+			var logs strings.Builder
+			stage := crossRepoGateStage(t, &logs, stackQAImage, []crossRepo{
+				{crossKit, map[string]string{"go.mod": kitGoModCross}, true},
+				{crossApp, vendoredApp(goMod), true},
+			}, nil, []string{crossApp})
+			g := stage.gate()
+			want := []string{crossApp + ": " + crossKit + "=github.com/deployment-io/kit|the Go module github.com/deployment-io/kit"}
+			if got := linkedDirs(g.linked); !reflect.DeepEqual(got, want) || !reflect.DeepEqual(g.backends, []string{crossApp}) || len(g.dropped) != 0 {
+				t.Errorf("gate = %+v, linked %v\nwant %v", g, got, want)
+			}
+			if !strings.Contains(logs.String(), keptLine(crossKit, "github.com/deployment-io/kit")) {
+				t.Errorf("log:\n%s", logs.String())
+			}
+		})
+		t.Run(replace+"not vendored", func(t *testing.T) {
+			var logs strings.Builder
+			stage := crossRepoGateStage(t, &logs, stackQAImage, []crossRepo{
+				{crossKit, map[string]string{"go.mod": kitGoModCross}, true},
+				{crossApp, map[string]string{"go.mod": goMod}, true},
+			}, nil, []string{crossApp})
+			g := stage.gate()
+			wantReason := fmt.Sprintf("%s depends on %s, which this Task also changes, and QA builds it against this Task's change only when %s, so QA can't check this change yet", crossApp, crossKit, vendorWhy)
+			if g.backends != nil || len(g.linked) != 0 || g.status != tasks.QAStatusSkipped || g.reason != wantReason {
+				t.Errorf("gate = %+v", g)
+			}
+			wantLog := fmt.Sprintf("QA stage: leaving %s's backend preview out — it uses the Go module github.com/deployment-io/kit from %s, which this Task also changes, and QA builds it against this Task's change only when %s\n", crossApp, crossKit, vendorWhy)
+			if !strings.Contains(logs.String(), wantLog) {
+				t.Errorf("log:\n%s", logs.String())
+			}
+		})
 	}
 }
 
@@ -272,8 +287,8 @@ func TestGoBuildVersion(t *testing.T) {
 func TestGoCrossRepoPrepareAndContainerSpec(t *testing.T) {
 	buildDir := t.TempDir()
 	writeFile(t, filepath.Join(buildDir, "go.mod"), "module a\n\ngo 1.27\n")
-	commands, err := goCrossRepoLinker{}.Prepare(buildDir, []crossRepoDependency{
-		{dir: crossKit, name: "github.com/deployment-io/kit"}, {dir: crossLib, name: "github.com/deployment-io/lib"},
+	commands, err := goEcosystem(t).Link(buildDir, []dependencies.Link{
+		{Name: "github.com/deployment-io/kit", Dir: crossRepoReplaceDir(0)}, {Name: "github.com/deployment-io/lib", Dir: crossRepoReplaceDir(1)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -286,10 +301,11 @@ func TestGoCrossRepoPrepareAndContainerSpec(t *testing.T) {
 	wantCommands := [][]string{
 		{"go", "mod", "edit", "-replace=github.com/deployment-io/kit=./.deployment-io/replace/0"},
 		{"go", "mod", "edit", "-replace=github.com/deployment-io/lib=./.deployment-io/replace/1"},
+		{"go", "list", "-e", "-deps", "-test", "-f", `{{""}}`, "./..."},
 		{"go", "mod", "vendor"},
 	}
-	if !reflect.DeepEqual(commands.commands, wantCommands) {
-		t.Errorf("commands = %q", commands.commands)
+	if !reflect.DeepEqual(commands.Commands, wantCommands) || commands.Summary != "go list, go mod vendor" {
+		t.Errorf("commands = %q, summary %q", commands.Commands, commands.Summary)
 	}
 	wantEnv := []string{"GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local", "GOMODCACHE=/cache/gomod", "GOCACHE=/tmp/go-build", "GOTMPDIR=/tmp"}
 	if !reflect.DeepEqual(cfg.Env, wantEnv) {
@@ -387,22 +403,36 @@ func crossRepoHookStage(t *testing.T, logs io.Writer, sourceErr map[string]error
 	return stage, &sources
 }
 
-func goLinkedApp(stage *qaStage) linkedBackend {
-	return linkedBackend{backendDir: crossApp, linker: goCrossRepoLinker{stage: stage}, dependencies: []crossRepoDependency{
-		{dir: crossKit, name: "github.com/deployment-io/kit", description: "the Go module github.com/deployment-io/kit"},
-		{dir: crossLib, name: "github.com/deployment-io/lib", description: "the Go module github.com/deployment-io/lib"},
+// goEcosystem is the registered Go adapter.
+func goEcosystem(t *testing.T) dependencies.Ecosystem {
+	t.Helper()
+	e, ok := dependencies.Lookup("go")
+	if !ok {
+		t.Fatal("no go ecosystem")
+	}
+	return e
+}
+
+func goLinkedApp(t *testing.T) linkedBackend {
+	return linkedBackend{backendDir: crossApp, ecosystem: goEcosystem(t), dependencies: []crossRepoDependency{
+		{dir: crossKit, names: []string{"github.com/deployment-io/kit"}, description: "the Go module github.com/deployment-io/kit"},
+		{dir: crossLib, names: []string{"github.com/deployment-io/lib"}, description: "the Go module github.com/deployment-io/lib"},
 	}}
 }
 
-func appBuildDir(t *testing.T) string {
+// appBuildDir is a build copy holding goMod ("" is crossAppGoMod).
+func appBuildDir(t *testing.T, goMod string) string {
 	t.Helper()
+	if goMod == "" {
+		goMod = crossAppGoMod
+	}
 	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "go.mod"), crossAppGoMod)
+	writeFile(t, filepath.Join(dir, "go.mod"), goMod)
 	return dir
 }
 
 const crossPreparingLine = "QA round 1: building " + crossApp + "'s preview against this Task's " + crossKit + " (github.com/deployment-io/kit) and " +
-	crossLib + " (github.com/deployment-io/lib) — go mod vendor in the preview's build copy only\n"
+	crossLib + " (github.com/deployment-io/lib) — go list, go mod vendor in the preview's build copy only\n"
 
 // Each dependency's build source lands at .deployment-io/replace/<k> of the
 // build copy before the commands run, in a container over the Step's cache.
@@ -412,7 +442,7 @@ func TestCrossRepoPrepareBuildPlacesTheDependencies(t *testing.T) {
 	stage.ctx = commandUtils.TaskJobContext{OrganizationID: "org-1", TaskID: "task-1", StepIndex: 2}
 	var checkedVolume string
 	stage.cacheExists = func(name string) bool { checkedVolume = name; return true }
-	buildDir := appBuildDir(t)
+	buildDir := appBuildDir(t, "")
 	// The copy brought a .deployment-io symlink: it's replaced, never followed.
 	outside := t.TempDir()
 	if err := os.Symlink(outside, filepath.Join(buildDir, ".deployment-io")); err != nil {
@@ -427,7 +457,7 @@ func TestCrossRepoPrepareBuildPlacesTheDependencies(t *testing.T) {
 		}
 	}
 	stage.crossRepoDocker = f.docker(time.Minute)
-	if err := stage.crossRepoPrepareBuild("QA round 1", goLinkedApp(stage), nil)(context.Background(), crossApp, buildDir, buildDir); err != nil {
+	if err := stage.crossRepoPrepareBuild("QA round 1", goLinkedApp(t), nil)(context.Background(), crossApp, buildDir, buildDir); err != nil {
 		t.Fatal(err)
 	}
 	if checkedVolume != "agentbox-cache-task-1-2" || len(f.hosts) != 1 || f.hosts[0].Mounts[1].Source != "agentbox-cache-task-1-2" || f.hosts[0].Mounts[0].Source != buildDir {
@@ -436,6 +466,7 @@ func TestCrossRepoPrepareBuildPlacesTheDependencies(t *testing.T) {
 	if want := []string{
 		"go mod edit -replace=github.com/deployment-io/kit=./.deployment-io/replace/0",
 		"go mod edit -replace=github.com/deployment-io/lib=./.deployment-io/replace/1",
+		`go list -e -deps -test -f {{""}} ./...`,
 		"go mod vendor",
 	}; !reflect.DeepEqual(f.commands, want) {
 		t.Errorf("commands = %q", f.commands)
@@ -471,6 +502,7 @@ func TestCrossRepoPrepareBuildFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		subdir      string
+		goMod       string
 		noCache     bool
 		sourceErr   map[string]error
 		docker      fakeCrossRepoDocker
@@ -483,6 +515,8 @@ func TestCrossRepoPrepareBuildFailures(t *testing.T) {
 		{name: "no cache", noCache: true, want: prefix + "the Step's dependency cache is gone"},
 		{name: "source", sourceErr: map[string]error{crossLib: errors.New("the merge result couldn't be checked out")}, wantSources: 2,
 			want: prefix + "couldn't make " + crossLib + "'s build source: the merge result couldn't be checked out"},
+		{name: "link", goMod: strings.Replace(crossAppGoMod, "go 1.27", "go 1.27rc1", 1), wantSources: 2,
+			want: prefix + "couldn't tell which Go version github.com/deployment-io/app-server builds with from its go.mod"},
 		{name: "pull", docker: fakeCrossRepoDocker{pullErr: errors.New("no route to host")}, wantSources: 2,
 			want: prefix + "couldn't pull golang:1.27: no route to host"},
 		{name: "exit", docker: fakeCrossRepoDocker{codes: map[string]int{"go mod vendor": 1}, output: map[string]string{"go mod vendor": vendorOutput.String()}}, wantSources: 2, wantCreated: true,
@@ -500,9 +534,9 @@ func TestCrossRepoPrepareBuildFailures(t *testing.T) {
 				timeout = time.Minute
 			}
 			stage.crossRepoDocker = f.docker(timeout)
-			buildDir := appBuildDir(t)
+			buildDir := appBuildDir(t, tc.goMod)
 			serviceDir := filepath.Join(buildDir, tc.subdir)
-			err := stage.crossRepoPrepareBuild("QA round 1", goLinkedApp(stage), nil)(context.Background(), crossApp, buildDir, serviceDir)
+			err := stage.crossRepoPrepareBuild("QA round 1", goLinkedApp(t), nil)(context.Background(), crossApp, buildDir, serviceDir)
 			if err == nil || err.Error() != tc.want {
 				t.Fatalf("error = %v\nwant %s", err, tc.want)
 			}
@@ -516,6 +550,9 @@ func TestCrossRepoPrepareBuildFailures(t *testing.T) {
 			}
 			if created := len(f.created) > 0; created != tc.wantCreated || !reflect.DeepEqual(f.removed, f.removedWant()) {
 				t.Errorf("created %v (want %v), removed %v", created, tc.wantCreated, f.removed)
+			}
+			if tc.goMod != "" && strings.Contains(logs.String(), "building") {
+				t.Errorf("the progress line was logged for a failing Link:\n%s", logs.String())
 			}
 			if tc.subdir != "" {
 				if strings.Contains(logs.String(), "building") {
@@ -557,90 +594,144 @@ func TestCopyTree(t *testing.T) {
 
 // --- the stack round -----------------------------------------------------------
 
-// fakeLinker is a crossRepoLinker that isn't Go: every backend in deps depends
-// on its list, qualifies unless in notOK, and is prepared with its image and
-// commands.
-type fakeLinker struct {
-	deps  map[string][]crossRepoDependency
-	notOK map[string]string
+// linkTestEcosystem is an ecosystem that isn't Go: its manifest is deps.txt,
+// with "provides <name>", "requires <name> <version>" and "overrides <name>"
+// lines; LinkNeeds is needs.txt's content; Link records its links and what
+// each link's directory held, and runs npm.
+type linkTestEcosystem struct {
+	links []dependencies.Link
+	// seen is, for each link, its directory's repository.txt.
+	seen []string
 }
 
-func (l fakeLinker) Detect(backendDir string, changed []string) []crossRepoDependency {
-	var out []crossRepoDependency
-	for _, d := range l.deps[backendDir] {
-		for _, c := range changed {
-			if c == d.dir && c != backendDir {
-				out = append(out, d)
-			}
+func (*linkTestEcosystem) Name() string                { return "fake-npm" }
+func (*linkTestEcosystem) Release() string             { return tasks.DependencyReleaseCommit }
+func (*linkTestEcosystem) Describe(name string) string { return "the npm package " + name }
+func (*linkTestEcosystem) PlanHint() string            { return "" }
+func (*linkTestEcosystem) VendorHint(string) string    { return "" }
+func (*linkTestEcosystem) Allowed(string) bool         { return false }
+
+func (*linkTestEcosystem) Source(string) (dependencies.RepositoryRef, bool) {
+	return dependencies.RepositoryRef{}, false
+}
+
+func (*linkTestEcosystem) PinnedCommit(string, string) (string, bool) { return "", false }
+
+func (*linkTestEcosystem) Bump(string, []dependencies.Bump, []string) (dependencies.Commands, error) {
+	return dependencies.Commands{}, errors.New("no bumps")
+}
+
+func (*linkTestEcosystem) Verify(string, []string) (dependencies.Commands, error) {
+	return dependencies.Commands{}, errors.New("no bumps")
+}
+
+func (*linkTestEcosystem) ReadManifest(dir string) (dependencies.Manifest, bool, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "deps.txt"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return dependencies.Manifest{}, false, nil
+	}
+	if err != nil {
+		return dependencies.Manifest{}, false, err
+	}
+	m := dependencies.Manifest{Requires: map[string]string{}}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		switch {
+		case len(fields) == 2 && fields[0] == "provides":
+			m.Provides = append(m.Provides, fields[1])
+		case len(fields) == 3 && fields[0] == "requires":
+			m.Requires[fields[1]] = fields[2]
+		case len(fields) == 2 && fields[0] == "overrides":
+			m.Overridden = append(m.Overridden, fields[1])
 		}
 	}
-	return out
+	return m, true, nil
 }
 
-func (l fakeLinker) Qualifies(backendDir string) (bool, string) {
-	if why, ok := l.notOK[backendDir]; ok {
-		return false, why
+func (*linkTestEcosystem) LinkNeeds(dir string) string {
+	data, _ := os.ReadFile(filepath.Join(dir, "needs.txt"))
+	return string(data)
+}
+
+func (e *linkTestEcosystem) Link(dir string, links []dependencies.Link) (dependencies.Commands, error) {
+	for _, l := range links {
+		e.links = append(e.links, l)
+		data, _ := os.ReadFile(filepath.Join(dir, filepath.FromSlash(l.Dir), "repository.txt"))
+		e.seen = append(e.seen, string(data))
 	}
-	return true, ""
+	return dependencies.Commands{Image: "node:22-bookworm", Commands: [][]string{{"npm", "install", "--offline"}}, Env: []string{"NPM_CONFIG_CACHE=/cache/npm"}, Summary: "npm install"}, nil
 }
 
-func (fakeLinker) CheckService(buildDir, serviceDir string) string {
-	if _, err := os.Stat(filepath.Join(serviceDir, "package.json")); err != nil {
-		return "it has no package.json"
-	}
-	return ""
+// registerLinkTestEcosystem registers a linkTestEcosystem beside Go until the
+// test ends.
+func registerLinkTestEcosystem(t *testing.T) *linkTestEcosystem {
+	t.Helper()
+	e := &linkTestEcosystem{}
+	t.Cleanup(dependencies.SetRegistryForTest([]dependencies.Ecosystem{goEcosystem(t), e}))
+	return e
 }
 
-func (fakeLinker) Prepare(string, []crossRepoDependency) (crossRepoCommands, error) {
-	return crossRepoCommands{image: "node:22-bookworm", commands: [][]string{{"npm", "install", "--offline"}}, env: []string{"NPM_CONFIG_CACHE=/cache/npm"}, summary: "npm install"}, nil
-}
-
-// The gate and the hook driven by a linker that isn't Go: kept and left out
-// with its description and why, prepared with its image and commands.
-func TestCrossRepoWithAnotherLinker(t *testing.T) {
+// The gate and the hook driven by an ecosystem that isn't Go: a repository
+// providing two names, one required and one overridden, is one dependency,
+// copied once and named once, linked under both names; a backend whose
+// LinkNeeds isn't met is left out with its text.
+func TestCrossRepoWithAnotherEcosystem(t *testing.T) {
 	const ui, app, worker = "0-acme/ui", "1-acme/app", "2-acme/worker"
+	e := registerLinkTestEcosystem(t)
 	var logs strings.Builder
-	stage := crossRepoGateStage(t, &logs, stackQAImage, []crossRepo{{ui, nil, true}, {app, nil, true}, {worker, nil, true}}, nil, []string{app, worker})
-	dep := crossRepoDependency{dir: ui, name: "@acme/ui", description: "the npm package @acme/ui"}
-	stage.linkers = []crossRepoLinker{fakeLinker{
-		deps:  map[string][]crossRepoDependency{app: {dep}, worker: {dep}},
-		notOK: map[string]string{worker: "it has a lockfile"},
-	}}
+	stage := crossRepoGateStage(t, &logs, stackQAImage, []crossRepo{
+		{ui, map[string]string{"deps.txt": "provides @acme/ui\nprovides @acme/ui-theme\n"}, true},
+		{app, map[string]string{"deps.txt": "provides @acme/app\nrequires @acme/ui 1.0.0\noverrides @acme/ui-theme\n"}, true},
+		{worker, map[string]string{"deps.txt": "requires @acme/ui 1.0.0\n", "needs.txt": "it has a lockfile"}, true},
+	}, nil, []string{app, worker})
 	g := stage.gate()
-	if !reflect.DeepEqual(g.backends, []string{app}) || len(g.linked) != 1 || g.linked[0].backendDir != app {
+	if !reflect.DeepEqual(g.backends, []string{app}) || len(g.linked) != 1 || g.linked[0].backendDir != app || g.linked[0].ecosystem != e {
 		t.Fatalf("gate = %+v", g)
 	}
-	for _, want := range []string{
-		"QA stage: 1-acme/app uses the npm package @acme/ui from 0-acme/ui, which this Task also changes — its preview builds against this Task's change\n",
-		"QA stage: leaving 2-acme/worker's backend preview out — it uses the npm package @acme/ui from 0-acme/ui, which this Task also changes, and QA builds it against this Task's change only when it has a lockfile\n",
-	} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("log:\n%s\nwant %s", logs.String(), want)
-		}
+	const described = "the npm package @acme/ui and the npm package @acme/ui-theme"
+	if got, want := linkedDirs(g.linked), []string{app + ": " + ui + "=@acme/ui,@acme/ui-theme|" + described}; !reflect.DeepEqual(got, want) {
+		t.Errorf("linked = %v\nwant %v", got, want)
+	}
+	kept := "QA stage: 1-acme/app uses " + described + " from 0-acme/ui, which this Task also changes — its preview builds against this Task's change\n"
+	if strings.Count(logs.String(), kept) != 1 {
+		t.Errorf("log:\n%s\nwant once %s", logs.String(), kept)
+	}
+	if want := "QA stage: leaving 2-acme/worker's backend preview out — it uses the npm package @acme/ui from 0-acme/ui, which this Task also changes, and QA builds it against this Task's change only when it has a lockfile\n"; !strings.Contains(logs.String(), want) {
+		t.Errorf("log:\n%s\nwant %s", logs.String(), want)
 	}
 	if got, want := g.dropped[0].previewError(), "left out: it uses the npm package @acme/ui from 0-acme/ui, which this Task also changes, and QA builds it against this Task's change only when it has a lockfile"; got != want {
 		t.Errorf("error = %q", got)
 	}
 
-	stage.crossRepoSource = func(context.Context, agenttools.DeployStaticSitePreviewDeps, string) (string, error) {
-		return t.TempDir(), nil
+	sources := 0
+	stage.crossRepoSource = func(_ context.Context, _ agenttools.DeployStaticSitePreviewDeps, repository string) (string, error) {
+		sources++
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "repository.txt"), repository)
+		return dir, nil
 	}
 	f := &fakeCrossRepoDocker{}
 	stage.crossRepoDocker = f.docker(time.Minute)
 	buildDir := t.TempDir()
-	writeFile(t, filepath.Join(buildDir, "package.json"), "{}")
 	if err := stage.crossRepoPrepareBuild("QA round 2", g.linked[0], nil)(context.Background(), app, buildDir, buildDir); err != nil {
 		t.Fatal(err)
+	}
+	if sources != 1 {
+		t.Errorf("sources made = %d, want 1", sources)
+	}
+	wantLinks := []dependencies.Link{{Name: "@acme/ui", Dir: ".deployment-io/replace/0"}, {Name: "@acme/ui-theme", Dir: ".deployment-io/replace/0"}}
+	if !reflect.DeepEqual(e.links, wantLinks) || !reflect.DeepEqual(e.seen, []string{ui, ui}) {
+		t.Errorf("links %+v, seen %q", e.links, e.seen)
 	}
 	if len(f.created) != 1 || f.created[0].Image != "node:22-bookworm" || !reflect.DeepEqual(f.created[0].Env, []string{"NPM_CONFIG_CACHE=/cache/npm"}) ||
 		!reflect.DeepEqual(f.commands, []string{"npm install --offline"}) {
 		t.Errorf("created %+v, commands %v", f.created, f.commands)
 	}
-	if want := "QA round 2: building 1-acme/app's preview against this Task's 0-acme/ui (@acme/ui) — npm install in the preview's build copy only\n"; !strings.Contains(logs.String(), want) {
+	if want := "QA round 2: building 1-acme/app's preview against this Task's 0-acme/ui (@acme/ui, @acme/ui-theme) — npm install in the preview's build copy only\n"; !strings.Contains(logs.String(), want) {
 		t.Errorf("log:\n%s", logs.String())
 	}
-	err := stage.crossRepoPrepareBuild("QA round 2", g.linked[0], nil)(context.Background(), app, t.TempDir(), t.TempDir())
-	if err == nil || err.Error() != "couldn't build 1-acme/app against this Task's 0-acme/ui: it has no package.json" {
+	err := stage.crossRepoPrepareBuild("QA round 2", g.linked[0], nil)(context.Background(), app, buildDir, filepath.Join(buildDir, "services", "api"))
+	if err == nil || err.Error() != "couldn't build 1-acme/app against this Task's 0-acme/ui: its service's root directory isn't the repository root" {
 		t.Errorf("error = %v", err)
 	}
 }
@@ -651,7 +742,7 @@ func TestQAStackRoundPreparesLinkedBackends(t *testing.T) {
 	f := &fakeStackOps{sites: map[string]string{"0-web": "web"}, backends: map[string]string{"1-api": "api", "2-worker": "worker"},
 		links: []task_previews.StackLinkV1{webLink(urlVar("VITE_API_URL", ""), nil)}}
 	stage, logs, specs := stackStage(t, []string{"web", "api", "worker", "kit"}, []string{"0-web"}, []string{"1-api", "2-worker"}, f)
-	stage.linkedBackends = []linkedBackend{{backendDir: "1-api", linker: fakeLinker{}, dependencies: []crossRepoDependency{{dir: "3-kit", name: "@acme/kit", description: "the npm package @acme/kit"}}}}
+	stage.linkedBackends = []linkedBackend{{backendDir: "1-api", ecosystem: &linkTestEcosystem{}, dependencies: []crossRepoDependency{{dir: "3-kit", names: []string{"@acme/kit"}, description: "the npm package @acme/kit"}}}}
 	stage.crossRepoSource = func(context.Context, agenttools.DeployStaticSitePreviewDeps, string) (string, error) {
 		return t.TempDir(), nil
 	}
@@ -701,7 +792,7 @@ func TestCrossRepoHookOnlyInTheStackPath(t *testing.T) {
 	var logs strings.Builder
 	stage := backendGateStage(t, &logs, []string{"0-web", "1-api"}, []string{"0-web"}, []string{"1-api"})
 	stage.backends = []string{"1-api"}
-	stage.linkedBackends = []linkedBackend{{backendDir: "1-api", linker: fakeLinker{}}}
+	stage.linkedBackends = []linkedBackend{{backendDir: "1-api", ecosystem: &linkTestEcosystem{}}}
 	stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
 		return &agenttools.DeployWebServicePreviewDeps{Record: record, LogsWriter: io.Discard}
 	}

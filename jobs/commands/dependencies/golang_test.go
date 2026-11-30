@@ -75,6 +75,9 @@ func TestGoReadManifest(t *testing.T) {
 	if !reflect.DeepEqual(m.Requires, want) {
 		t.Errorf("Requires = %v, want %v", m.Requires, want)
 	}
+	if want := []string{"github.com/acme/forked", "github.com/acme/local", "github.com/acme/other", "github.com/acme/pinned"}; !reflect.DeepEqual(m.Overridden, want) {
+		t.Errorf("Overridden = %v, want %v", m.Overridden, want)
+	}
 }
 
 func TestGoReadManifestWithoutAModuleLine(t *testing.T) {
@@ -82,7 +85,7 @@ func TestGoReadManifestWithoutAModuleLine(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("ok %v, err %v", ok, err)
 	}
-	if len(m.Provides) != 0 || m.Requires["github.com/acme/kit"] != "v1.4.0" {
+	if len(m.Provides) != 0 || m.Requires["github.com/acme/kit"] != "v1.4.0" || m.Overridden != nil {
 		t.Errorf("manifest = %+v", m)
 	}
 }

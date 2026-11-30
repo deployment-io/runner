@@ -1,14 +1,11 @@
 package commands
 
 import (
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/deployment-io/deployment-runner-kit/enums/parameters_enums"
@@ -34,7 +31,7 @@ require (
 
 require golang.org/x/sys v0.20.0 // indirect
 `
-	appServerDroppedLog    = "QA stage: leaving 2-deployment-io/app-server's backend preview out — it uses the Go module github.com/deployment-io/kit from 1-deployment-io/kit, which this Task also changes, and a preview builds against the version in its go.mod; QA can check it once that change is released"
+	appServerDroppedLog    = "QA stage: leaving 2-deployment-io/app-server's backend preview out — it uses the Go module github.com/deployment-io/kit from 1-deployment-io/kit, which this Task also changes, and a preview builds against the version its manifest pins; QA can check it once that change is released"
 	appServerDroppedReason = "2-deployment-io/app-server depends on 1-deployment-io/kit, which this Task also changes; previews build against the released 1-deployment-io/kit, so QA can't check this change yet"
 	// The stack path's, for a backend that doesn't vendor its dependencies.
 	appServerNotVendoredLog    = "QA stage: leaving 2-deployment-io/app-server's backend preview out — it uses the Go module github.com/deployment-io/kit from 1-deployment-io/kit, which this Task also changes, and QA builds it against this Task's change only when it vendors its dependencies (vendor/modules.txt at the repository root)\n"
@@ -193,25 +190,26 @@ func TestQAGateLeavesOutABackendUsingAChangedGoModule(t *testing.T) {
 	}
 }
 
-// A go.mod that can't be read (other than not being there) keeps the backend,
-// logged.
+// A go.mod that can't be read (other than not being there; here a directory)
+// keeps the backend, logged.
 func TestQAGateKeepsABackendWhoseGoModCannotBeRead(t *testing.T) {
 	const kit, app = "1-deployment-io/kit", "2-deployment-io/app-server"
 	for _, unreadable := range []string{app, kit} {
 		t.Run(unreadable, func(t *testing.T) {
 			var logs strings.Builder
 			stage := goModGateStage(t, &logs, backendQAImage, []goModRepo{{kit, kitGoMod, true}, {app, appServerGoMod, true}}, nil, []string{app})
-			stage.readFile = func(path string) ([]byte, error) {
-				if path == filepath.Join(stage.workDirHost, unreadable, "go.mod") {
-					return nil, errors.New("permission denied")
-				}
-				return os.ReadFile(path)
+			goMod := filepath.Join(stage.workDirHost, unreadable, "go.mod")
+			if err := os.Remove(goMod); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(goMod, 0o755); err != nil {
+				t.Fatal(err)
 			}
 			g := stage.gate()
 			if !reflect.DeepEqual(g.backends, []string{app}) || g.status != "" {
 				t.Errorf("gate = %+v, want the backend kept", g)
 			}
-			want := fmt.Sprintf("QA stage: could not read %s's go.mod (permission denied)", unreadable)
+			want := fmt.Sprintf("QA stage: %s: couldn't read go.mod: not a regular file (d---------) — not checking it for libraries this Task changes\n", unreadable)
 			if !strings.Contains(logs.String(), want) || strings.Contains(logs.String(), appServerDroppedLog) {
 				t.Errorf("log:\n%s", logs.String())
 			}
@@ -232,54 +230,8 @@ func TestQAGateDoesNotFollowAGoModSymlink(t *testing.T) {
 	if !reflect.DeepEqual(g.backends, []string{app}) || g.status != "" {
 		t.Errorf("gate = %+v, want the backend kept", g)
 	}
-	if want := fmt.Sprintf("QA stage: could not read %s's go.mod (not a regular file", app); !strings.Contains(logs.String(), want) {
+	if want := fmt.Sprintf("QA stage: %s: couldn't read go.mod: not a regular file (L---------) — not checking it for libraries this Task changes\n", app); !strings.Contains(logs.String(), want) {
 		t.Errorf("log:\n%s", logs.String())
-	}
-}
-
-func TestReadGoModFile(t *testing.T) {
-	dir := t.TempDir()
-	regular := filepath.Join(dir, "go.mod")
-	writeFile(t, regular, kitGoMod)
-	if data, err := readGoModFile(regular); err != nil || string(data) != kitGoMod {
-		t.Errorf("regular file = %q, %v", data, err)
-	}
-	if _, err := readGoModFile(filepath.Join(dir, "missing")); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("missing file: %v, want fs.ErrNotExist", err)
-	}
-	link := filepath.Join(dir, "link")
-	if err := os.Symlink(regular, link); err != nil {
-		t.Fatal(err)
-	}
-	fifo := filepath.Join(dir, "fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	large := filepath.Join(dir, "large")
-	writeFile(t, large, strings.Repeat("x", goModMaxBytes+1))
-	for _, path := range []string{link, fifo, large, "/dev/zero", dir} {
-		if _, err := readGoModFile(path); err == nil || errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("%s: %v, want an error other than not-found", path, err)
-		}
-	}
-}
-
-// The module path may also be declared in a block.
-func TestParseGoModModuleBlock(t *testing.T) {
-	for _, data := range []string{
-		"module (\n\tgithub.com/deployment-io/kit\n)\n",
-		"module (\n\t\"github.com/deployment-io/kit\" // the kit\n)\n",
-		"module ( github.com/deployment-io/kit )\n",
-		"module(github.com/deployment-io/kit)\n",
-		"module ( github.com/deployment-io/kit\n)\n",
-	} {
-		if module, _ := parseGoMod([]byte(data)); module != "github.com/deployment-io/kit" {
-			t.Errorf("parseGoMod(%q) module = %q", data, module)
-		}
-	}
-	module, required := parseGoMod([]byte("module (\n\tgithub.com/deployment-io/app-server\n)\nrequire github.com/deployment-io/kit v1.4.0\n"))
-	if module != "github.com/deployment-io/app-server" || !reflect.DeepEqual(required, map[string]bool{"github.com/deployment-io/kit": true}) {
-		t.Errorf("module %q, required %v", module, required)
 	}
 }
 
@@ -343,41 +295,5 @@ func TestQAStackReportsADroppedBackend(t *testing.T) {
 	// The pull request says it was left out, not that it failed to deploy.
 	if line := qaWiringLine(stage.roundWiring[0], stage.roundWiring); !strings.Contains(line, "api's preview was left out") || strings.Contains(line, "failed") {
 		t.Errorf("wiring line = %q", line)
-	}
-}
-
-// A line inside another directive's block is never read as module or require.
-func TestParseGoModSkipsOtherBlocks(t *testing.T) {
-	data := "module github.com/deployment-io/kit\n\n" +
-		"replace (\n\tmodule => ./module\n\trequire => ./require\n)\n" +
-		"exclude ( example.com/old v1.0.0 )\n" +
-		"require example.com/dep v1.0.0\n" +
-		"retract (\n\tv1.0.0\n)\n" +
-		"require (\n\tgithub.com/acme/kit v1.2.0 // indirect\n)\n"
-	module, required := parseGoMod([]byte(data))
-	if module != "github.com/deployment-io/kit" {
-		t.Errorf("module = %q", module)
-	}
-	if want := map[string]bool{"example.com/dep": true, "github.com/acme/kit": true}; !reflect.DeepEqual(required, want) {
-		t.Errorf("required = %v, want %v", required, want)
-	}
-}
-
-// The shared parser (dependencies.ParseGoMod) gives the QA gate the same
-// required module paths for every gate and linker fixture.
-func TestParseGoModKeysOfTheQAFixtures(t *testing.T) {
-	for _, tc := range []struct {
-		goMod string
-		want  map[string]bool
-	}{
-		{kitGoMod, map[string]bool{}},
-		{kitGoModCross, map[string]bool{}},
-		{libGoMod, map[string]bool{}},
-		{appServerGoMod, map[string]bool{"github.com/aws/aws-sdk-go-v2": true, "github.com/deployment-io/kit": true, "golang.org/x/sys": true}},
-		{crossAppGoMod, map[string]bool{"github.com/deployment-io/kit": true, "github.com/deployment-io/lib": true}},
-	} {
-		if _, got := parseGoMod([]byte(tc.goMod)); !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("parseGoMod(%q) required = %v, want %v", tc.goMod, got, tc.want)
-		}
 	}
 }
