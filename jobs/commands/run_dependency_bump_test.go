@@ -98,6 +98,14 @@ func (f *fakeEcosystem) Verify(_ string, private []string) (dependencies.Command
 
 func (f *fakeEcosystem) PlanHint() string { return "Fake packages: deps.txt" }
 
+// VendorHint is "run fake-vendor." for a repository that has copy.txt.
+func (f *fakeEcosystem) VendorHint(repoDir string) string {
+	if _, err := os.Stat(filepath.Join(repoDir, "copy.txt")); err != nil {
+		return ""
+	}
+	return "run fake-vendor."
+}
+
 func (f *fakeEcosystem) Allowed(path string) bool {
 	return path == "deps.txt" || strings.HasPrefix(path, "vendor/")
 }

@@ -22,6 +22,8 @@ type Ecosystem interface {
 	Describe(name string) string
 	// PlanHint is the line the planning prompt lists this ecosystem with: its kind of library and where a repository declares what it provides and requires ("Go modules: a repository's go.mod names its module and the modules it requires").
 	PlanHint() string
+	// VendorHint tells an agent how to update the copy of its dependencies that repoDir commits, when that copy can lack part of a dependency the repository requires; "" when repoDir keeps no such copy.
+	VendorHint(repoDir string) string
 	// ReadManifest reads repoDir's manifest; ok is false when repoDir isn't this ecosystem's.
 	ReadManifest(repoDir string) (m Manifest, ok bool, err error)
 	// Source is the git repository that provides name; ok is false for a name no git repository on a known host provides.

@@ -52,6 +52,7 @@ func (cr *CheckoutRepository) runForTask(parameters map[string]interface{}, logs
 	baseDir := commandUtils.GetTaskRepositoriesBaseDir(ctx.OrganizationID, ctx.TaskID)
 	baseCommits := make([]baseCommitOutput, 0, len(ctx.Entries))
 	startUp := cr.newStartUpBumps(parameters, ctx, jobID, logsWriter)
+	var vendorLines []string
 	for idx, entry := range ctx.Entries {
 		repoDir := commandUtils.GetTaskRepositoryDir(ctx.OrganizationID, ctx.TaskID, idx, entry.Name)
 		io.WriteString(logsWriter, fmt.Sprintf("Checking out repo %s into %s\n", entry.Name, repoDir))
@@ -63,6 +64,8 @@ func (cr *CheckoutRepository) runForTask(parameters map[string]interface{}, logs
 		if err := startUp.bump(idx, repoDir); err != nil {
 			return parameters, fmt.Errorf("error checking out repo %s: %s", entry.Name, err)
 		}
+		// Read after the bump, so the lines match the checkout the agent gets.
+		vendorLines = append(vendorLines, vendorHintLines(repoDirRelativeToWorkDir(repoDir, baseDir), repoDir)...)
 		baseCommits = append(baseCommits, recordBaseCommit(idx, entry.Name, repoDir, baseDir, logsWriter))
 	}
 	emitTaskEventForJob(ctx, jobID, logsWriter, checkoutDoneEvent(ctx.Entries))
@@ -73,6 +76,7 @@ func (cr *CheckoutRepository) runForTask(parameters map[string]interface{}, logs
 		io.WriteString(logsWriter, fmt.Sprintf("warning: could not record base commits: %s\n", err))
 	}
 	startUp.finish(parameters)
+	appendVendoredCopiesPrompt(parameters, vendorLines)
 	return parameters, nil
 }
 

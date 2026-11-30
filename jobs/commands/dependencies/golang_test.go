@@ -288,3 +288,26 @@ func TestGoPinnedCommit(t *testing.T) {
 		}
 	}
 }
+
+func TestGoVendorHint(t *testing.T) {
+	want := "vendor/ holds only the packages this Go module imports. After you add an import of a package it lacks (the build says \"cannot find module providing package\"), run `GOWORK=off go mod vendor`. It copies the versions go.mod requires, which are already downloaded, and changes neither go.mod nor go.sum."
+	if got := (goEcosystem{}).VendorHint(fixtureRepo(t, map[string]string{"go.mod": appGoMod, "vendor/modules.txt": "# github.com/acme/kit v1.0.0\n"})); got != want {
+		t.Errorf("VendorHint = %q, want %q", got, want)
+	}
+	for name, files := range map[string]map[string]string{
+		"no go.mod":             {"vendor/modules.txt": "x\n"},
+		"no vendor/modules.txt": {"go.mod": appGoMod},
+	} {
+		if got := (goEcosystem{}).VendorHint(fixtureRepo(t, files)); got != "" {
+			t.Errorf("%s: VendorHint = %q, want empty", name, got)
+		}
+	}
+	target := fixtureRepo(t, map[string]string{"go.mod": appGoMod})
+	dir := fixtureRepo(t, map[string]string{"vendor/modules.txt": "x\n"})
+	if err := os.Symlink(filepath.Join(target, "go.mod"), filepath.Join(dir, "go.mod")); err != nil {
+		t.Fatal(err)
+	}
+	if got := (goEcosystem{}).VendorHint(dir); got != "" {
+		t.Errorf("symlinked go.mod: VendorHint = %q, want empty", got)
+	}
+}
