@@ -60,6 +60,17 @@ func TestVerifyAPIRequestRegistered(t *testing.T) {
 	if !json.Valid([]byte(verifyAPIRequestInputSchema)) {
 		t.Error("the input schema isn't JSON")
 	}
+	var schema struct {
+		Properties map[string]struct {
+			Required []string `json:"required"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal([]byte(verifyAPIRequestInputSchema), &schema); err != nil {
+		t.Fatal(err)
+	}
+	if f, ok := schema.Properties["fill"]; !ok || strings.Join(f.Required, ",") != "marker,text,count" {
+		t.Errorf("fill in the schema = %+v (listed %v)", f, ok)
+	}
 }
 
 // Each method is sent as asked, with the caller's headers and body as given and
@@ -144,10 +155,77 @@ func TestVerifyAPIRequestRefusesBadArguments(t *testing.T) {
 		{map[string]any{"url": apiTestURL, "headers": many}, "at most 20 headers"},
 		{map[string]any{"url": apiTestURL, "timeout_seconds": 0}, "timeout_seconds must be between 1 and 60"},
 		{map[string]any{"url": apiTestURL, "timeout_seconds": 61}, "timeout_seconds must be between 1 and 60"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "fill": fill("FILL", "a", 10)}, "fill needs a body that contains its marker"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "body": "", "fill": fill("FILL", "a", 10)}, "fill needs a body that contains its marker"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "body": "FILL", "fill": fill("", "a", 10)}, "fill.marker and fill.text must each be 1 to 100 bytes"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "body": "FILL", "fill": fill("FILL", strings.Repeat("a", 101), 10)}, "fill.marker and fill.text must each be 1 to 100 bytes"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "body": "FILL", "fill": fill("FILL", "a", 0)}, "fill.count must be between 1 and 4194304, got 0"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "body": "FILL", "fill": fill("FILL", "a", 4194305)}, "fill.count must be between 1 and 4194304, got 4194305"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "body": "{}", "fill": fill("FILL", "a", 10)}, "fill.marker must appear exactly once in body, found 0"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "body": "FILL FILL", "fill": fill("FILL", "a", 10)}, "fill.marker must appear exactly once in body, found 2"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "body": "xFILL", "fill": fill("FILL", "a", 4194304)}, "the filled body would be 4194305 bytes, at most 4194304 allowed"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "body": "FILL" + strings.Repeat("x", 64*1024-3), "fill": fill("FILL", "a", 1)}, "body is 65537 bytes, at most 65536 allowed"},
+		{map[string]any{"url": apiTestURL, "method": "POST", "body": strings.Repeat("x", 64*1024+1)}, "body is 65537 bytes, at most 65536 allowed"},
 	} {
 		if err := apiCallErr(t, tool, tc.args); !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v: error %q, want %q", tc.args, err, tc.want)
 		}
+	}
+}
+
+func fill(marker, text string, count int) map[string]any {
+	return map[string]any{"marker": marker, "text": text, "count": count}
+}
+
+func parseFilled(t *testing.T, body string, f map[string]any) string {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]any{"url": apiTestURL, "method": "POST", "body": body, "fill": f})
+	args, err := parseVerifyAPIRequestArgs(raw)
+	if err != nil {
+		t.Fatalf("%s: %v", body, err)
+	}
+	return *args.Body
+}
+
+func TestVerifyAPIRequestFill(t *testing.T) {
+	got := parseFilled(t, `{"d":"FILL"}`, fill("FILL", "a", 50000))
+	if got != `{"d":"`+strings.Repeat("a", 50000)+`"}` || len(got) != len(`{"d":""}`)+50000 || strings.Contains(got, "FILL") {
+		t.Errorf("filled body has %d bytes", len(got))
+	}
+	if got := parseFilled(t, `{"d":"FILL"}`, fill("FILL", "ab", 50000)); len(got) != len(`{"d":""}`)+100000 {
+		t.Errorf("filled body with a two-character text has %d bytes", len(got))
+	}
+	if got := parseFilled(t, "xFILL", fill("FILL", "a", 4*1024*1024-1)); len(got) != verifyAPIRequestMaxFilledBodyBytes {
+		t.Errorf("filled body has %d bytes", len(got))
+	}
+	if got := parseFilled(t, "FILL", fill("FILL", "a", 1024*1024+1)); len(got) != 1024*1024+1 {
+		t.Errorf("filled body has %d bytes", len(got))
+	}
+}
+
+// A handled call with fill sends the filled body and reports its size.
+func TestVerifyAPIRequestSendsTheFilledBody(t *testing.T) {
+	var got string
+	probeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = string(b)
+	})
+	tool := apiTestTool(nil)
+	res, out := apiCall(t, tool, map[string]any{"method": "POST", "url": apiTestURL + "/items",
+		"body": `{"description":"FILL"}`, "fill": fill("FILL", "a", 50001)})
+	want := `{"description":"` + strings.Repeat("a", 50001) + `"}`
+	if got != want {
+		t.Errorf("the server saw %d bytes, want %d", len(got), len(want))
+	}
+	if res.Status != http.StatusOK || res.RequestBodyBytes != len(want) {
+		t.Errorf("status %d, request_body_bytes %d, want %d", res.Status, res.RequestBodyBytes, len(want))
+	}
+	if strings.Contains(out, strings.Repeat("a", 100)) {
+		t.Error("the result carries the filled body")
+	}
+	_, out = apiCall(t, tool, map[string]any{"url": apiTestURL + "/"})
+	if strings.Contains(out, "request_body_bytes") {
+		t.Errorf("a call without a body has request_body_bytes: %s", out)
 	}
 }
 
