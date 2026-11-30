@@ -23,7 +23,11 @@ func TestAskPromptHasNoPlanRules(t *testing.T) {
 
 // dependentSpecRule is the end of the sentence telling a dependent Task's spec
 // that the start-up bump has already moved it to the library's merged commit.
-const dependentSpecRule = "tells its agent not to edit them, and tells it to stop and say so if the names it needs from the library aren't there."
+const dependentSpecRule = "tells its agent not to edit the manifest or lock file, or a vendored copy by hand, and tells it to stop and say so if the names it needs from the library aren't there."
+
+// vendoredCopyRule follows dependentSpecRule: a vendored copy can lack a new
+// part of the library, and the dependent's agent has the command that adds it.
+const vendoredCopyRule = "A vendored copy can lack a part of the library that the dependent doesn't use yet, such as a new package. The dependent's agent is given the command that adds it, under \"[Committed copies of dependencies]\" in its prompt: put new library code where it fits the library best, whatever its dependents vendor, and when a dependent needs such a part, its spec tells its agent to add it with that command before deciding that a name is missing."
 
 func TestPlanRulesText(t *testing.T) {
 	n := strconv.Itoa(sessions.MaxPlanTasks)
@@ -34,7 +38,7 @@ func TestPlanRulesText(t *testing.T) {
 		`"when" is always "merge"`,
 		"Only these kinds of library are rebuilt this way; for any other, keep one Task:\n  - Go modules: a repository's go.mod names its module and the modules it requires\n- Keep one Task",
 		"Keep one Task with several repositories for an API and the page or client that reads it",
-		dependentSpecRule,
+		dependentSpecRule + " " + vendoredCopyRule + " Only these kinds of library are rebuilt this way",
 		"A message carries a task-spec block or a task-plan block, never both.",
 	} {
 		if !strings.Contains(planRules, want) {
@@ -134,6 +138,9 @@ func TestBuildPlanRules(t *testing.T) {
 	}
 	if !strings.Contains(got, dependentSpecRule) {
 		t.Errorf("the dependent's spec rule isn't in the text built for other ecosystems:\n%s", got)
+	}
+	if !strings.Contains(got, dependentSpecRule+" "+vendoredCopyRule+" Only these kinds") {
+		t.Errorf("the vendored copy rule doesn't follow the dependent's spec rule:\n%s", got)
 	}
 	if strings.Contains(got, "Registry packages") {
 		t.Error("an ecosystem released by registry must not be listed")

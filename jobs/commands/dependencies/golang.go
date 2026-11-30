@@ -25,6 +25,19 @@ func (goEcosystem) PlanHint() string {
 	return "Go modules: a repository's go.mod names its module and the modules it requires"
 }
 
+// goVendorHint is VendorHint's text for a module that vendors.
+const goVendorHint = "vendor/ holds only the packages this Go module imports. After you add an import of a package it lacks (the build says \"cannot find module providing package\"), run `GOWORK=off go mod vendor`. It copies the versions go.mod requires, which are already downloaded, and changes neither go.mod nor go.sum."
+
+// VendorHint is goVendorHint when repoDir has a readable go.mod and commits
+// vendor/modules.txt: go mod vendor copies only the packages a module
+// imports, so a new import of a required module can be missing.
+func (e goEcosystem) VendorHint(repoDir string) string {
+	if _, ok, err := e.ReadManifest(repoDir); !ok || err != nil || !goVendors(repoDir) {
+		return ""
+	}
+	return goVendorHint
+}
+
 // ReadManifest reads repoDir/go.mod only (no nested modules), as a regular
 // file of at most GoModMaxBytes. Provides is its module path; Requires leaves
 // out every module go.mod replaces, since bumping a replaced module's require
