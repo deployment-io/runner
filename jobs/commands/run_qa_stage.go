@@ -76,9 +76,9 @@ const (
 const qaNoStaticSiteOrBackendReason = "no static site or backend service in this change"
 
 // qaBackendUsesChangedRepositoryReason is, outside the stack path, the skipped
-// reason when every backend was left out because it uses a Go module another
+// reason when every backend was left out because it uses a library another
 // repository of the Task changes, and no static site is left: a backend preview builds against the
-// version its go.mod pins, not this Task's change. Formatted with the first
+// version its manifest pins, not this Task's change. Formatted with the first
 // backend left out and the repository it depends on (the latter twice).
 const qaBackendUsesChangedRepositoryReason = "%s depends on %s, which this Task also changes; previews build against the released %s, so QA can't check this change yet"
 
@@ -209,7 +209,7 @@ type qaStage struct {
 	// previews before each QA round, in work-dir order.
 	backends []string
 	// droppedBackends are, in the stack path, the backends the gate left out
-	// because they use a Go module of another changed repository: each round
+	// because they use a library of another changed repository: each round
 	// reports them as backend previews that couldn't be planned.
 	droppedBackends []droppedBackend
 	// linkedBackends are, in the stack path, the kept backends that use a
@@ -282,14 +282,9 @@ type qaStage struct {
 	spawnQA        func(spec agentboxSpawnSpec) (agentResult, error)
 	cacheExists    func(name string) bool
 	reviewer       func(rs *reviewStage)
-	// readFile reads a file host-side for the gate's go.mod and vendor checks;
-	// nil is dependencies.ReadBoundedRegularFile.
-	readFile func(path string) ([]byte, error)
-	// linkers are the gate's crossRepoLinkers; nil is Go's alone.
 	// crossRepoSource makes a dependency's build source (nil:
 	// agenttools.PreviewBuildSource); crossRepoDocker runs a cross-repo build's
 	// container (nil: Docker's).
-	linkers         []crossRepoLinker
 	crossRepoSource func(ctx context.Context, deps agenttools.DeployStaticSitePreviewDeps, repository string) (string, error)
 	crossRepoDocker *crossRepoDocker
 	// prefetchBrowser starts the QA browser image's download before round 1;

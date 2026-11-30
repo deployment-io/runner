@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/deployment-io/deployment-runner-kit/tasks"
@@ -41,7 +42,7 @@ func (e goEcosystem) VendorHint(repoDir string) string {
 // ReadManifest reads repoDir/go.mod only (no nested modules), as a regular
 // file of at most GoModMaxBytes. Provides is its module path; Requires leaves
 // out every module go.mod replaces, since bumping a replaced module's require
-// line doesn't change what builds.
+// line doesn't change what builds; Overridden is those modules.
 func (goEcosystem) ReadManifest(repoDir string) (Manifest, bool, error) {
 	data, err := ReadBoundedRegularFile(filepath.Join(repoDir, "go.mod"), GoModMaxBytes)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -56,10 +57,13 @@ func (goEcosystem) ReadManifest(repoDir string) (Manifest, bool, error) {
 		m.Provides = []string{gomod.Module}
 	}
 	for name, version := range gomod.Requires {
-		if !gomod.Replaced[name] {
+		if gomod.Replaced[name] {
+			m.Overridden = append(m.Overridden, name)
+		} else {
 			m.Requires[name] = version
 		}
 	}
+	sort.Strings(m.Overridden)
 	return m, true, nil
 }
 

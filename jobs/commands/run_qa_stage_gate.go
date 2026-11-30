@@ -2,10 +2,8 @@ package commands
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,7 +13,6 @@ import (
 	"github.com/deployment-io/deployment-runner-kit/jobs"
 	"github.com/deployment-io/deployment-runner-kit/tasks"
 	"github.com/deployment-io/deployment-runner/agenttools"
-	"github.com/deployment-io/deployment-runner/jobs/commands/dependencies"
 )
 
 // gitEmptyTree is git's empty tree: the base a repository with no recorded
@@ -44,9 +41,9 @@ type qaGate struct {
 // gate decides whether QA runs, before anything is spawned. It classifies
 // every CHANGED repository: a static site the runner can build a preview of,
 // a backend the runner deploys as a web-service preview itself, or both. A
-// backend that uses the Go module of another changed repository is built
-// against the change in the stack path when it qualifies, and left out
-// otherwise (dropBackendsUsingChangedRepositories). It returns:
+// backend that uses a library of another changed repository is built
+// against the change in the stack path when its ecosystem can link it, and
+// left out otherwise (dropBackendsUsingChangedRepositories). It returns:
 //
 //	{static, backends, "", ""}       run QA on these repositories;
 //	{nil, nil, "", ""}               no repository changed — no QA run, no result;
@@ -241,9 +238,10 @@ func (s *qaStage) backendRepositories(changed []string) []string {
 	return backends
 }
 
-// droppedBackend is a backend left out because it uses description (the Go
-// module <path>) from dependencyDir, a repository this Task changes; why is
-// what QA needs to build it against the change ("" outside the stack path).
+// droppedBackend is a backend left out because it uses description (as its
+// ecosystem's Describe names it) from dependencyDir, a repository this Task
+// changes; why is what QA needs to build it against the change ("" outside
+// the stack path).
 type droppedBackend struct {
 	backendDir, dependencyDir, description, why string
 }
@@ -263,9 +261,9 @@ func (d droppedBackend) skippedReason() string {
 }
 
 // dropBackendsUsingChangedRepositories sorts out every backend that uses a
-// library of another CHANGED repository of the Task (crossRepoLinker.Detect):
-// its preview would build against the version its manifest pins. In the stack
-// path a backend that qualifies (crossRepoLinker.Qualifies) is kept and linked
+// library of another CHANGED repository of the Task (detectCrossRepo): its
+// preview would build against the version its manifest pins. In the stack
+// path a backend its ecosystem can link (LinkNeeds is "") is kept and linked
 // — its preview builds against this Task's change (prepareCrossRepoBuild) —
 // and one that doesn't is left out; outside it every such backend is left
 // out. An unchanged repository's released version is what the build uses
@@ -276,18 +274,18 @@ func (s *qaStage) dropBackendsUsingChangedRepositories(backends, changed []strin
 	var dropped []droppedBackend
 	var linked []linkedBackend
 	for _, dir := range backends {
-		linker, deps := s.detectCrossRepo(dir, changed)
+		ecosystem, deps := s.detectCrossRepo(dir, changed)
 		if len(deps) == 0 {
 			kept = append(kept, dir)
 			continue
 		}
 		first := deps[0]
 		if !stack {
-			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: leaving %s's backend preview out — it uses %s from %s, which this Task also changes, and a preview builds against the version in its go.mod; QA can check it once that change is released\n", dir, first.description, first.dir))
+			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: leaving %s's backend preview out — it uses %s from %s, which this Task also changes, and a preview builds against the version its manifest pins; QA can check it once that change is released\n", dir, first.description, first.dir))
 			dropped = append(dropped, droppedBackend{backendDir: dir, dependencyDir: first.dir, description: first.description})
 			continue
 		}
-		if ok, why := linker.Qualifies(dir); !ok {
+		if why := ecosystem.LinkNeeds(filepath.Join(s.workDirHost, dir)); why != "" {
 			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: leaving %s's backend preview out — it uses %s from %s, which this Task also changes, and QA builds it against this Task's change only when %s\n", dir, first.description, first.dir, why))
 			dropped = append(dropped, droppedBackend{backendDir: dir, dependencyDir: first.dir, description: first.description, why: why})
 			continue
@@ -296,48 +294,9 @@ func (s *qaStage) dropBackendsUsingChangedRepositories(backends, changed []strin
 			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: %s uses %s from %s, which this Task also changes — its preview builds against this Task's change\n", dir, d.description, d.dir))
 		}
 		kept = append(kept, dir)
-		linked = append(linked, linkedBackend{backendDir: dir, linker: linker, dependencies: deps})
+		linked = append(linked, linkedBackend{backendDir: dir, ecosystem: ecosystem, dependencies: deps})
 	}
 	return kept, dropped, linked
-}
-
-// readGoMod reads dir's go.mod under the work dir: its module path and every
-// module path it requires. ok is false when there is no go.mod or it can't be
-// read (logged).
-func (s *qaStage) readGoMod(dir string) (module string, required map[string]bool, ok bool) {
-	read := s.readFile
-	if read == nil {
-		read = readGoModFile
-	}
-	data, err := read(filepath.Join(s.workDirHost, dir, "go.mod"))
-	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: could not read %s's go.mod (%s) — not checking it for modules this Task changes\n", dir, err))
-		}
-		return "", nil, false
-	}
-	module, required = parseGoMod(data)
-	return module, required, true
-}
-
-// goModMaxBytes bounds a go.mod read host-side.
-const goModMaxBytes = dependencies.GoModMaxBytes
-
-// readGoModFile reads path when it is a regular file of at most goModMaxBytes
-// (dependencies.ReadBoundedRegularFile).
-func readGoModFile(path string) ([]byte, error) {
-	return dependencies.ReadBoundedRegularFile(path, goModMaxBytes)
-}
-
-// parseGoMod is the QA gate's view of a go.mod (dependencies.ParseGoMod): the
-// module path and the paths of every require, // indirect included.
-func parseGoMod(data []byte) (module string, required map[string]bool) {
-	gomod := dependencies.ParseGoMod(data)
-	required = map[string]bool{}
-	for path := range gomod.Requires {
-		required[path] = true
-	}
-	return gomod.Module, required
 }
 
 // readQARepositoriesFromJobOutput is every checked-out repository recorded in
