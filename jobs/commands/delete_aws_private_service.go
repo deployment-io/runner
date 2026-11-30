@@ -146,6 +146,13 @@ func deletePrivateServiceEcsService(parameters map[string]interface{}, ecsClient
 		return nil, err
 	}
 	registryArns, securityGroupIDs := serviceRegistryArns(service), serviceSecurityGroupIDs(service)
+	// A delete that failed partway leaves the service INACTIVE for a while; a
+	// repeated delete only has its DNS name left to delete.
+	if isServiceInactive(service) {
+		logAlreadyGone(logsWriter, "ECS service", ecsServiceName)
+		deleteDnsServices(parameters, registryArns, logsWriter)
+		return securityGroupIDs, nil
+	}
 	io.WriteString(logsWriter, fmt.Sprintf("Deleting ECS service: %s in cluster: %s\n", ecsServiceName, clusterArn))
 	_, err = ecsClient.DeleteService(context.TODO(), &ecs.DeleteServiceInput{
 		Service: aws.String(ecsServiceName),
@@ -158,7 +165,8 @@ func deletePrivateServiceEcsService(parameters map[string]interface{}, ecsClient
 		deleteDnsServices(parameters, registryArns, logsWriter)
 		return securityGroupIDs, nil
 	}
-	if err != nil {
+	// A service that is no longer active is already being deleted: wait for it.
+	if err != nil && !isServiceNotActiveError(err) {
 		return nil, err
 	}
 	inactiveWaiter := ecs.NewServicesInactiveWaiter(ecsClient)
