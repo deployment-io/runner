@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudfront"
@@ -44,6 +45,15 @@ type fakeWebServiceAWS struct {
 	serviceGroups   []string
 	groups          map[string]ec2Types.SecurityGroup
 	deleteGroupErrs map[string][]error
+	// deleteTargetGroupErrs are the errors deleting the target group returns, in turn.
+	deleteTargetGroupErrs []error
+
+	// The service is ACTIVE (or serviceStatus, if set) until DeleteService is
+	// called and INACTIVE after, or from the start with serviceInactive.
+	serviceStatus   string
+	serviceInactive bool
+	// sleeps counts the pauses between in-use retries.
+	sleeps int
 }
 
 func (f *fakeWebServiceAWS) call(operation, argument string) error {
@@ -83,6 +93,7 @@ func (f *fakeWebServiceAWS) DeleteDistribution(_ context.Context, in *cloudfront
 }
 
 func (f *fakeWebServiceAWS) DeleteService(_ context.Context, in *ecs.DeleteServiceInput, _ ...func(*ecs.Options)) (*ecs.DeleteServiceOutput, error) {
+	f.serviceInactive = true
 	return &ecs.DeleteServiceOutput{}, f.call("DeleteService", aws.ToString(in.Service))
 }
 
@@ -90,7 +101,14 @@ func (f *fakeWebServiceAWS) DescribeServices(_ context.Context, in *ecs.Describe
 	if err := f.call("DescribeServices", strings.Join(in.Services, ",")); err != nil {
 		return nil, err
 	}
-	service := ecsTypes.Service{Status: aws.String("INACTIVE")}
+	status := "ACTIVE"
+	if f.serviceStatus != "" {
+		status = f.serviceStatus
+	}
+	if f.serviceInactive {
+		status = "INACTIVE"
+	}
+	service := ecsTypes.Service{Status: aws.String(status)}
 	if len(f.serviceGroups) > 0 {
 		service.NetworkConfiguration = &ecsTypes.NetworkConfiguration{AwsvpcConfiguration: &ecsTypes.AwsVpcConfiguration{
 			Subnets: []string{"subnet-a"}, SecurityGroups: f.serviceGroups,
@@ -139,6 +157,12 @@ func (f *fakeWebServiceAWS) DescribeTargetGroups(_ context.Context, in *elasticl
 }
 
 func (f *fakeWebServiceAWS) DeleteTargetGroup(_ context.Context, in *elasticloadbalancingv2.DeleteTargetGroupInput, _ ...func(*elasticloadbalancingv2.Options)) (*elasticloadbalancingv2.DeleteTargetGroupOutput, error) {
+	if len(f.deleteTargetGroupErrs) > 0 {
+		f.calls = append(f.calls, "DeleteTargetGroup "+aws.ToString(in.TargetGroupArn))
+		err := f.deleteTargetGroupErrs[0]
+		f.deleteTargetGroupErrs = f.deleteTargetGroupErrs[1:]
+		return nil, err
+	}
 	return &elasticloadbalancingv2.DeleteTargetGroupOutput{}, f.call("DeleteTargetGroup", aws.ToString(in.TargetGroupArn))
 }
 
@@ -223,11 +247,14 @@ func runWebServiceDelete(t *testing.T, parameters map[string]interface{}, fake *
 	t.Helper()
 	savedPause := deleteWebServiceLoadBalancerPause
 	savedGrant := grantPreviewDeployAccess
+	savedSleep := awsInUseRetrySleep
 	t.Cleanup(func() {
 		deleteWebServiceLoadBalancerPause = savedPause
 		grantPreviewDeployAccess = savedGrant
+		awsInUseRetrySleep = savedSleep
 	})
 	deleteWebServiceLoadBalancerPause = 0
+	awsInUseRetrySleep = func(time.Duration) { fake.sleeps++ }
 	grantPreviewDeployAccess = func(map[string]interface{}) error {
 		fake.calls = append(fake.calls, "grantPreviewDeployAccess")
 		return nil
@@ -539,5 +566,195 @@ func TestDeleteWebServiceCloudfrontGoneMidway(t *testing.T) {
 				t.Errorf("logs lack the already gone line:\n%s", logs)
 			}
 		})
+	}
+}
+
+func countCalls(calls []string, call string) int {
+	n := 0
+	for _, c := range calls {
+		if c == call {
+			n++
+		}
+	}
+	return n
+}
+
+const inUseLog = "is still in use; retrying for up to 5 minutes"
+
+func repeatErr(err error, n int) []error {
+	errs := make([]error, n)
+	for i := range errs {
+		errs[i] = err
+	}
+	return errs
+}
+
+// AWS can hold the target group, then the load balancer's security group, for
+// a while after the load balancer is gone: each delete is retried while in use.
+func TestDeleteWebServiceRetriesWhileInUse(t *testing.T) {
+	targetGroupInUse := &elbTypes.ResourceInUseException{Message: aws.String("Target group is currently in use by a listener or a rule")}
+	groupInUse := &smithy.GenericAPIError{Code: "DependencyViolation", Message: "resource sg-alb has a dependent object"}
+
+	t.Run("target group", func(t *testing.T) {
+		fake := &fakeWebServiceAWS{deleteTargetGroupErrs: []error{targetGroupInUse, targetGroupInUse}}
+		logs, err := runWebServiceDelete(t, webServiceDeleteParameters(), fake)
+		if err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+		if n := countCalls(fake.calls, "DeleteTargetGroup "+testTargetGroupArn); n != 3 || fake.sleeps != 2 {
+			t.Errorf("%d deletes, %d sleeps; want 3, 2", n, fake.sleeps)
+		}
+		if last := fake.calls[len(fake.calls)-1]; last != "DeleteSecurityGroup sg-alb" {
+			t.Errorf("calls:\n%s", strings.Join(fake.calls, "\n"))
+		}
+		if strings.Count(logs, "Target group "+testTargetGroupArn+" "+inUseLog) != 1 {
+			t.Errorf("logs:\n%s", logs)
+		}
+	})
+
+	t.Run("security group", func(t *testing.T) {
+		stubSecurityGroupSleep(t)
+		fake := previewStackFake()
+		fake.deleteGroupErrs = map[string][]error{"sg-alb": {groupInUse, groupInUse}}
+		logs, err := runWebServiceDelete(t, webServiceDeleteParameters(), fake)
+		if err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+		if n := countCalls(fake.calls, "DeleteSecurityGroup sg-alb"); n != 3 || fake.sleeps != 2 {
+			t.Errorf("%d deletes, %d sleeps; want 3, 2", n, fake.sleeps)
+		}
+		if n := countCalls(fake.calls, "RevokeSecurityGroupIngress sg-pvsg sg-alb:8080"); n != 1 {
+			t.Errorf("revoked %d times:\n%s", n, strings.Join(fake.calls, "\n"))
+		}
+		if strings.Count(logs, "Security group sg-alb "+inUseLog) != 1 {
+			t.Errorf("logs:\n%s", logs)
+		}
+	})
+}
+
+// Still in use after 5 minutes: 21 tries, and AWS's error fails the delete.
+func TestDeleteWebServiceStillInUseFails(t *testing.T) {
+	targetGroupInUse := &elbTypes.ResourceInUseException{Message: aws.String("in use")}
+	fake := &fakeWebServiceAWS{deleteTargetGroupErrs: repeatErr(targetGroupInUse, 30)}
+	_, err := runWebServiceDelete(t, webServiceDeleteParameters(), fake)
+	var inUse *elbTypes.ResourceInUseException
+	if !errors.As(err, &inUse) {
+		t.Fatalf("err = %v, want ResourceInUseException", err)
+	}
+	if n := countCalls(fake.calls, "DeleteTargetGroup "+testTargetGroupArn); n != 21 || fake.sleeps != 20 {
+		t.Errorf("%d deletes, %d sleeps; want 21, 20", n, fake.sleeps)
+	}
+	for _, c := range fake.calls {
+		if strings.HasPrefix(c, "DeleteSecurityGroup") {
+			t.Fatalf("carried on past the target group: %q", fake.calls)
+		}
+	}
+
+	groupInUse := &smithy.GenericAPIError{Code: "DependencyViolation"}
+	fake = &fakeWebServiceAWS{deleteGroupErrs: map[string][]error{"sg-alb": repeatErr(groupInUse, 30)}}
+	_, err = runWebServiceDelete(t, webServiceDeleteParameters(), fake)
+	if !isSecurityGroupErrorCode(err, "DependencyViolation") {
+		t.Fatalf("err = %v, want DependencyViolation", err)
+	}
+	if n := countCalls(fake.calls, "DeleteSecurityGroup sg-alb"); n != 21 || fake.sleeps != 20 {
+		t.Errorf("%d deletes, %d sleeps; want 21, 20", n, fake.sleeps)
+	}
+}
+
+// A resource found gone on a retry counts as deleted; another error on a retry
+// fails the delete without another try.
+func TestDeleteWebServiceInUseThenOtherResult(t *testing.T) {
+	targetGroupInUse := &elbTypes.ResourceInUseException{Message: aws.String("in use")}
+	groupInUse := &smithy.GenericAPIError{Code: "DependencyViolation"}
+	accessDenied := &smithy.GenericAPIError{Code: "AccessDenied"}
+
+	fake := &fakeWebServiceAWS{deleteTargetGroupErrs: []error{targetGroupInUse, &elbTypes.TargetGroupNotFoundException{}}}
+	logs, err := runWebServiceDelete(t, webServiceDeleteParameters(), fake)
+	if err != nil || !strings.Contains(logs, "Target group "+testTargetGroupArn+" was already gone") {
+		t.Errorf("target group gone: err %v, logs:\n%s", err, logs)
+	}
+
+	fake = &fakeWebServiceAWS{deleteGroupErrs: map[string][]error{"sg-alb": {groupInUse, &smithy.GenericAPIError{Code: "InvalidGroup.NotFound"}}}}
+	logs, err = runWebServiceDelete(t, webServiceDeleteParameters(), fake)
+	if err != nil || !strings.Contains(logs, "Security group sg-alb was already gone") {
+		t.Errorf("security group gone: err %v, logs:\n%s", err, logs)
+	}
+
+	fake = &fakeWebServiceAWS{deleteTargetGroupErrs: []error{targetGroupInUse, accessDenied, targetGroupInUse}}
+	_, err = runWebServiceDelete(t, webServiceDeleteParameters(), fake)
+	if !errors.Is(err, accessDenied) || countCalls(fake.calls, "DeleteTargetGroup "+testTargetGroupArn) != 2 || fake.sleeps != 1 {
+		t.Errorf("target group access denied: err %v, %d sleeps, calls %q", err, fake.sleeps, fake.calls)
+	}
+
+	fake = &fakeWebServiceAWS{deleteGroupErrs: map[string][]error{"sg-alb": {groupInUse, accessDenied, groupInUse}}}
+	_, err = runWebServiceDelete(t, webServiceDeleteParameters(), fake)
+	if !errors.Is(err, accessDenied) || countCalls(fake.calls, "DeleteSecurityGroup sg-alb") != 2 || fake.sleeps != 1 {
+		t.Errorf("security group access denied: err %v, %d sleeps, calls %q", err, fake.sleeps, fake.calls)
+	}
+
+	// Without an in-use error first, nothing is retried.
+	for _, operation := range []string{"DeleteTargetGroup", "DeleteSecurityGroup"} {
+		fake = &fakeWebServiceAWS{errs: map[string]error{operation: accessDenied}}
+		if _, err = runWebServiceDelete(t, webServiceDeleteParameters(), fake); !errors.Is(err, accessDenied) || fake.sleeps != 0 {
+			t.Errorf("%s: err %v, %d sleeps", operation, err, fake.sleeps)
+		}
+	}
+}
+
+// A service a failed delete left INACTIVE isn't deleted again or waited for.
+func TestDeleteWebServiceInactiveService(t *testing.T) {
+	fake := &fakeWebServiceAWS{serviceInactive: true, serviceGroups: []string{"sg-pvsg"}}
+	var logs bytes.Buffer
+	groups, err := deleteWebServiceEcsService(webServiceDeleteParameters(), fake, &logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"DescribeServices es-deployment-1"}; !reflect.DeepEqual(fake.calls, want) {
+		t.Errorf("calls %q, want %q", fake.calls, want)
+	}
+	if !reflect.DeepEqual(groups, []string{"sg-pvsg"}) {
+		t.Errorf("groups %v", groups)
+	}
+	if !strings.Contains(logs.String(), "ECS service es-deployment-1 was already gone") {
+		t.Errorf("logs:\n%s", logs.String())
+	}
+}
+
+// An ACTIVE or DRAINING service is deleted and waited for as before.
+func TestDeleteWebServiceActiveOrDrainingService(t *testing.T) {
+	for _, status := range []string{"ACTIVE", "DRAINING"} {
+		t.Run(status, func(t *testing.T) {
+			fake := &fakeWebServiceAWS{serviceStatus: status}
+			if _, err := runWebServiceDelete(t, webServiceDeleteParameters(), fake); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if !reflect.DeepEqual(fake.calls, productionDeleteCalls) {
+				t.Errorf("calls:\n%s", strings.Join(fake.calls, "\n"))
+			}
+		})
+	}
+}
+
+// ServiceNotActiveException from DeleteService is recognized by its code: the
+// SDK returns it as a generic API error. Another error still fails.
+func TestDeleteWebServiceNotActiveByCode(t *testing.T) {
+	for name, notActive := range map[string]error{
+		"typed":   &ecsTypes.ServiceNotActiveException{},
+		"generic": &smithy.GenericAPIError{Code: "ServiceNotActiveException"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeWebServiceAWS{errs: map[string]error{"DeleteService": notActive}}
+			if _, err := runWebServiceDelete(t, webServiceDeleteParameters(), fake); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if !reflect.DeepEqual(fake.calls, productionDeleteCalls) {
+				t.Errorf("calls:\n%s", strings.Join(fake.calls, "\n"))
+			}
+		})
+	}
+	failure := &smithy.GenericAPIError{Code: "ServiceNotFoundOrSomethingElse"}
+	fake := &fakeWebServiceAWS{errs: map[string]error{"DeleteService": failure}}
+	if _, err := deleteWebServiceEcsService(webServiceDeleteParameters(), fake, &bytes.Buffer{}); !errors.Is(err, failure) {
+		t.Errorf("err = %v, want %v", err, failure)
 	}
 }

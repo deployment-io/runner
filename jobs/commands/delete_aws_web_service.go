@@ -223,6 +223,12 @@ func deleteWebServiceEcsService(parameters map[string]interface{}, ecsClient del
 		return nil, err
 	}
 	securityGroupIDs := serviceSecurityGroupIDs(service)
+	// A delete that failed partway leaves the service INACTIVE for a while; a
+	// repeated delete has nothing left to do for it.
+	if isServiceInactive(service) {
+		logAlreadyGone(logsWriter, "ECS service", ecsServiceName)
+		return securityGroupIDs, nil
+	}
 	io.WriteString(logsWriter, fmt.Sprintf("Deleting ECS service: %s in cluster: %s\n", ecsServiceName, clusterArn))
 	_, err = ecsClient.DeleteService(context.TODO(), &ecs.DeleteServiceInput{
 		Service: aws.String(ecsServiceName),
@@ -235,8 +241,7 @@ func deleteWebServiceEcsService(parameters map[string]interface{}, ecsClient del
 		return securityGroupIDs, nil
 	}
 	// A service that is no longer active is already being deleted: wait for it.
-	var serviceNotActive *ecsTypes.ServiceNotActiveException
-	if err != nil && !errors.As(err, &serviceNotActive) {
+	if err != nil && !isServiceNotActiveError(err) {
 		return nil, err
 	}
 	inactiveWaiter := ecs.NewServicesInactiveWaiter(ecsClient)
@@ -248,6 +253,18 @@ func deleteWebServiceEcsService(parameters map[string]interface{}, ecsClient del
 		return nil, err
 	}
 	return securityGroupIDs, nil
+}
+
+func isServiceInactive(service *ecsTypes.Service) bool {
+	return service != nil && aws.ToString(service.Status) == "INACTIVE"
+}
+
+// isServiceNotActiveError reports whether err is ECS's ServiceNotActiveException.
+// It goes by the code: DeleteService doesn't map that error to its type, so it
+// comes back as a generic API error.
+func isServiceNotActiveError(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "ServiceNotActiveException"
 }
 
 func deleteWebServiceEcrRepository(parameters map[string]interface{}, ecrClient deleteWebServiceECRAPI, logsWriter io.Writer) error {
@@ -286,6 +303,35 @@ func isSecurityGroupNotFoundError(err error) bool {
 		return apiErr.ErrorCode() == "InvalidGroup.NotFound"
 	}
 	return false
+}
+
+func isTargetGroupInUseError(err error) bool {
+	var resourceInUse *elbTypes.ResourceInUseException
+	return errors.As(err, &resourceInUse)
+}
+
+// Swapped by tests so retrying runs without real time passing.
+var (
+	awsInUseRetryPause   = 15 * time.Second
+	awsInUseRetryTimeout = 5 * time.Minute
+	awsInUseRetrySleep   = time.Sleep
+)
+
+// retryWhileInUse calls remove, and again every awsInUseRetryPause for up to
+// awsInUseRetryTimeout while inUse reports its error. Any other result, or the
+// last in-use error, is returned unchanged.
+func retryWhileInUse(resource string, inUse func(error) bool, remove func() error, logsWriter io.Writer) error {
+	err := remove()
+	retries := int(awsInUseRetryTimeout / awsInUseRetryPause)
+	for i := 0; i < retries && err != nil && inUse(err); i++ {
+		if i == 0 {
+			io.WriteString(logsWriter, fmt.Sprintf("%s is still in use; retrying for up to %d minutes\n",
+				resource, int(awsInUseRetryTimeout/time.Minute)))
+		}
+		awsInUseRetrySleep(awsInUseRetryPause)
+		err = remove()
+	}
+	return err
 }
 
 func deleteWebServiceLoadBalancer(parameters map[string]interface{}, elbClient deleteWebServiceELBAPI, logsWriter io.Writer) error {
@@ -351,7 +397,11 @@ func deleteWebServiceTargetGroup(parameters map[string]interface{}, elbClient de
 		targetGroupArn = aws.ToString(output.TargetGroups[0].TargetGroupArn)
 	}
 	io.WriteString(logsWriter, fmt.Sprintf("Deleting target group: %s\n", targetGroupArn))
-	_, err := elbClient.DeleteTargetGroup(context.TODO(), &elasticloadbalancingv2.DeleteTargetGroupInput{TargetGroupArn: aws.String(targetGroupArn)})
+	// AWS can hold the target group for a while after its load balancer is gone.
+	err := retryWhileInUse("Target group "+targetGroupArn, isTargetGroupInUseError, func() error {
+		_, err := elbClient.DeleteTargetGroup(context.TODO(), &elasticloadbalancingv2.DeleteTargetGroupInput{TargetGroupArn: aws.String(targetGroupArn)})
+		return err
+	}, logsWriter)
 	if isTargetGroupNotFoundError(err) {
 		logAlreadyGone(logsWriter, "Target group", targetGroupArn)
 		return nil
@@ -387,10 +437,17 @@ func deleteWebServiceAlbSecurityGroup(parameters map[string]interface{}, ec2Clie
 	}
 	revokePreviewStackIngressFrom(ec2Client, serviceGroupIDs, albSecurityGroupID, logsWriter)
 	io.WriteString(logsWriter, fmt.Sprintf("Deleting security group: %s\n", albSecurityGroupID))
-	_, err := ec2Client.DeleteSecurityGroup(context.TODO(), &ec2.DeleteSecurityGroupInput{
-		DryRun:  aws.Bool(false),
-		GroupId: aws.String(albSecurityGroupID),
-	})
+	// Like the target group, the group can stay in use for a while after the
+	// load balancer is gone.
+	err := retryWhileInUse("Security group "+albSecurityGroupID, func(err error) bool {
+		return isSecurityGroupErrorCode(err, "DependencyViolation")
+	}, func() error {
+		_, err := ec2Client.DeleteSecurityGroup(context.TODO(), &ec2.DeleteSecurityGroupInput{
+			DryRun:  aws.Bool(false),
+			GroupId: aws.String(albSecurityGroupID),
+		})
+		return err
+	}, logsWriter)
 	if isSecurityGroupNotFoundError(err) {
 		logAlreadyGone(logsWriter, "Security group", albSecurityGroupID)
 		return nil

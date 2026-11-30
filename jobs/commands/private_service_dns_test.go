@@ -21,6 +21,7 @@ import (
 	ecsTypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/servicediscovery"
 	sd_types "github.com/aws/aws-sdk-go-v2/service/servicediscovery/types"
+	"github.com/aws/smithy-go"
 	"github.com/deployment-io/deployment-runner-kit/deployments"
 	"github.com/deployment-io/deployment-runner-kit/enums/parameters_enums"
 	"github.com/deployment-io/deployment-runner-kit/jobs"
@@ -666,12 +667,18 @@ func TestVpcDnsAttributeErrorsAreLogged(t *testing.T) {
 }
 
 // fakePrivateServiceDelete stands in for ECS deleting a private service: the
-// service is ACTIVE with registries until DeleteService, INACTIVE after.
+// service is ACTIVE (or status, if set) with registries until DeleteService is
+// called (whether or not it fails), INACTIVE after. inactive makes it INACTIVE
+// from the start, as a service a failed delete left behind; groups are its
+// security groups.
 type fakePrivateServiceDelete struct {
 	calls       []string
 	registries  []string
+	groups      []string
 	describeErr error
 	notFound    bool
+	status      string
+	inactive    bool
 	deleteErr   error
 	deleted     bool
 }
@@ -689,15 +696,26 @@ func (f *fakePrivateServiceDelete) DescribeServices(_ context.Context, in *ecs.D
 	}
 	service := liveService(testNamespaceArn, f.registries...)
 	service.Status = aws.String("ACTIVE")
+	if f.status != "" {
+		service.Status = aws.String(f.status)
+	}
+	if f.inactive {
+		service.Status = aws.String("INACTIVE")
+	}
+	if len(f.groups) > 0 {
+		service.NetworkConfiguration = &ecsTypes.NetworkConfiguration{AwsvpcConfiguration: &ecsTypes.AwsVpcConfiguration{
+			Subnets: []string{"subnet-a"}, SecurityGroups: f.groups,
+		}}
+	}
 	return &ecs.DescribeServicesOutput{Services: []ecsTypes.Service{*service}}, nil
 }
 
 func (f *fakePrivateServiceDelete) DeleteService(_ context.Context, in *ecs.DeleteServiceInput, _ ...func(*ecs.Options)) (*ecs.DeleteServiceOutput, error) {
 	f.calls = append(f.calls, "ecs DeleteService "+aws.ToString(in.Service))
+	f.deleted = true
 	if f.deleteErr != nil {
 		return nil, f.deleteErr
 	}
-	f.deleted = true
 	return &ecs.DeleteServiceOutput{}, nil
 }
 
@@ -886,6 +904,81 @@ func TestServiceDeploymentConfiguration(t *testing.T) {
 				if !reflect.DeepEqual(got, tc.want) {
 					t.Errorf("%s deployment configuration %+v; want %+v", name, got, tc.want)
 				}
+			}
+		})
+	}
+}
+
+// A service a failed delete left INACTIVE isn't deleted again: it is already
+// gone, its DNS name is still deleted and its security groups are returned.
+func TestDeletePrivateServiceInactiveService(t *testing.T) {
+	ecsClient := &fakePrivateServiceDelete{registries: []string{testDnsServiceArn}, groups: []string{"sg-pvsg"}, inactive: true}
+	cloudMap := newFakeCloudMap()
+	originalCloudMap := getServiceDiscoveryClient
+	t.Cleanup(func() { getServiceDiscoveryClient = originalCloudMap })
+	getServiceDiscoveryClient = func(map[string]interface{}) (serviceDiscoveryAPI, error) { return cloudMap, nil }
+	var logs bytes.Buffer
+	groups, err := deletePrivateServiceEcsService(privateServiceDeployParameters(), ecsClient, testClusterArn, &logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"ecs DescribeServices es-deployment-1"}; !reflect.DeepEqual(ecsClient.calls, want) {
+		t.Errorf("ECS calls %v, want %v", ecsClient.calls, want)
+	}
+	if !reflect.DeepEqual(groups, []string{"sg-pvsg"}) {
+		t.Errorf("groups %v", groups)
+	}
+	if !containsCall(cloudMap.calls, "DeleteService srv-api") {
+		t.Errorf("Cloud Map calls %v", cloudMap.calls)
+	}
+	if !strings.Contains(logs.String(), "ECS service es-deployment-1 was already gone") {
+		t.Errorf("logs:\n%s", logs.String())
+	}
+}
+
+// An ACTIVE or DRAINING service is deleted, waited for and its DNS name deleted.
+func TestDeletePrivateServiceActiveOrDrainingService(t *testing.T) {
+	for _, status := range []string{"ACTIVE", "DRAINING"} {
+		t.Run(status, func(t *testing.T) {
+			ecsClient := &fakePrivateServiceDelete{registries: []string{testDnsServiceArn}, status: status}
+			cloudMap := newFakeCloudMap()
+			_, calls, err := runPrivateServiceDelete(t, ecsClient, cloudMap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{
+				"ecs DescribeServices es-deployment-1",
+				"ecs DeleteService es-deployment-1",
+				"ecs DescribeServices es-deployment-1",
+			}
+			if !reflect.DeepEqual(ecsClient.calls, want) || !containsCall(calls, "DeleteService srv-api") {
+				t.Errorf("calls:\n%s", strings.Join(calls, "\n"))
+			}
+		})
+	}
+}
+
+// ServiceNotActiveException from DeleteService, typed or generic, means the
+// service is already being deleted: it is waited for and its DNS name deleted.
+func TestDeletePrivateServiceNotActiveStillWaits(t *testing.T) {
+	for name, notActive := range map[string]error{
+		"typed":   &ecsTypes.ServiceNotActiveException{Message: aws.String("not active")},
+		"generic": &smithy.GenericAPIError{Code: "ServiceNotActiveException", Message: "not active"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ecsClient := &fakePrivateServiceDelete{registries: []string{testDnsServiceArn}, deleteErr: notActive}
+			cloudMap := newFakeCloudMap()
+			_, calls, err := runPrivateServiceDelete(t, ecsClient, cloudMap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{
+				"ecs DescribeServices es-deployment-1",
+				"ecs DeleteService es-deployment-1",
+				"ecs DescribeServices es-deployment-1",
+			}
+			if !reflect.DeepEqual(ecsClient.calls, want) || !containsCall(calls, "DeleteService srv-api") {
+				t.Errorf("calls:\n%s", strings.Join(calls, "\n"))
 			}
 		})
 	}
