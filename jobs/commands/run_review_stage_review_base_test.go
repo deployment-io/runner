@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -218,5 +219,78 @@ func TestAReviewBaseErrorStopsTheReviewOfAQAFix(t *testing.T) {
 	}
 	if r := review.Rounds[1]; r.Round != 2 || r.Completed || r.Error != reviewBaseErrorText {
 		t.Errorf("the round after the QA fix = %+v, want failed with %q", r, reviewBaseErrorText)
+	}
+}
+
+// --- the stage RunReviewStage.Run builds -----------------------------------------
+
+// newReviewBaseStage is the stage RunReviewStage.Run would build from these
+// bases: built by newStage itself, so it loads them as Run does.
+func newReviewBaseStage(t *testing.T, taskID string, bases ...baseCommitOutput) *reviewStage {
+	t.Helper()
+	parameters := withBaseCommits(t, implementerJobParameters(t), bases...)
+	return (&RunReviewStage{}).newStage(parameters, reviewStageInputs{
+		ctx:           commandUtils.TaskJobContext{OrganizationID: "org-1", TaskID: taskID},
+		workDirHost:   t.TempDir(),
+		participation: participationOn,
+	}, io.Discard)
+}
+
+func TestNewStageLoadsTheReviewBases(t *testing.T) {
+	stage := newReviewBaseStage(t, "task-new-stage",
+		baseCommitOutput{Index: 0, Name: "acme/api", Dir: "0-acme/api", CommitSHA: "aaa", ReviewBaseSHA: "a00"},
+		baseCommitOutput{Index: 1, Name: "acme/web", Dir: "1-acme/web", CommitSHA: "bbb"},
+	)
+	env := reviewEnv(t, stage, 1)
+	if got, want := decodeEnvJSON(t, env["REVIEW_BASE_COMMITS"]), map[string]string{"0-acme/api": "a00", "1-acme/web": "bbb"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("REVIEW_BASE_COMMITS = %v, want %v", got, want)
+	}
+	if got, want := decodeEnvJSON(t, env["REVIEW_RUN_BASE_COMMITS"]), map[string]string{"0-acme/api": "aaa", "1-acme/web": "bbb"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("REVIEW_RUN_BASE_COMMITS = %v, want %v", got, want)
+	}
+}
+
+func TestNewStageLoadsTheReviewBaseError(t *testing.T) {
+	stage := newReviewBaseStage(t, "task-new-stage-error", basesWithAnError...)
+	if _, err := stage.reviewSpawnEnv(1); err == nil || err.Error() != reviewBaseErrorText {
+		t.Errorf("round 1: err = %v, want %q", err, reviewBaseErrorText)
+	}
+}
+
+func TestTheOnlyRepositorysReviewBaseErrorIsTheRoundsReason(t *testing.T) {
+	const taskID = "task-only-repository-base-error"
+	stage := newReviewBaseStage(t, taskID,
+		baseCommitOutput{Index: 0, Name: "acme/web", Dir: "0-acme/web", CommitSHA: "bbb", ReviewBaseError: reviewBaseErrorText},
+	)
+	out, err := stage.run()
+	if err != nil {
+		t.Fatalf("run: %s", err)
+	}
+	review := readReviewFromJobOutput(out)
+	if review == nil || len(review.Rounds) != 1 {
+		t.Fatalf("review = %+v, want one round", review)
+	}
+	if r := review.Rounds[0]; r.Completed || r.Error != reviewBaseErrorText {
+		t.Errorf("round = %+v, want a failed round with reason %q", r, reviewBaseErrorText)
+	}
+	if _, err := os.Stat(reviewRoundOutputPath(commandUtils.GetTaskRepositoriesBaseDir("org-1", taskID), 1)); err == nil {
+		t.Error("a review container's output directory was prepared")
+	}
+}
+
+func TestTheFirstReviewBaseErrorInWorkDirOrderIsKept(t *testing.T) {
+	parameters := withBaseCommits(t, map[string]interface{}{},
+		baseCommitOutput{Index: 2, Name: "acme/docs", Dir: "2-acme/docs", CommitSHA: "ccc", ReviewBaseError: "third"},
+		baseCommitOutput{Index: 1, Name: "acme/web", Dir: "1-acme/web", CommitSHA: "bbb", ReviewBaseError: "second"},
+		baseCommitOutput{Index: 0, Name: "acme/api", Dir: "0-acme/api", CommitSHA: "aaa", ReviewBaseSHA: "a00"},
+	)
+	got := readReviewBasesFromJobOutput(parameters)
+	want := reviewBases{
+		commits:    map[string]string{"0-acme/api": "a00"},
+		runCommits: map[string]string{"0-acme/api": "aaa"},
+		err:        "second",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("bases = %+v, want %+v", got, want)
 	}
 }

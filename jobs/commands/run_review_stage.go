@@ -168,19 +168,41 @@ func (rs *RunReviewStage) Run(parameters map[string]interface{}, logsWriter io.W
 	// The fix diffs written for a round are removed when that round ends; this
 	// is the net for a round that crashed before it could.
 	defer os.RemoveAll(filepath.Join(workDirHost, reviewFixDiffDirName))
+	return rs.newStage(parameters, reviewStageInputs{
+		ctx:           ctx,
+		workDirHost:   workDirHost,
+		cacheVolume:   cacheVolume,
+		cacheKept:     cacheKept,
+		participation: participation,
+	}, logsWriter).run()
+}
+
+// reviewStageInputs is what Run has already worked out by the time it builds
+// the stage.
+type reviewStageInputs struct {
+	ctx           commandUtils.TaskJobContext
+	workDirHost   string
+	cacheVolume   string
+	cacheKept     bool
+	participation int64
+}
+
+// newStage builds the stage Run runs, review bases included. It touches no
+// Docker, file or network.
+func (rs *RunReviewStage) newStage(parameters map[string]interface{}, in reviewStageInputs, logsWriter io.Writer) *reviewStage {
 	// Resolved ONCE, before the loop: every round of this stage runs on the
 	// same reviewer, and so does every round's record.
 	reviewerParams, reviewerFailure := reviewerParameters(parameters)
 	stage := &reviewStage{
-		ctx:             ctx,
+		ctx:             in.ctx,
 		parameters:      parameters,
-		workDirHost:     workDirHost,
-		cacheVolume:     cacheVolume,
-		vendored:        cacheKept,
+		workDirHost:     in.workDirHost,
+		cacheVolume:     in.cacheVolume,
+		vendored:        in.cacheKept,
 		reviewerParams:  reviewerParams,
 		reviewerFailure: reviewerFailure,
 		logsWriter:      logsWriter,
-		participation:   participation,
+		participation:   in.participation,
 		thresholds:      decodeMustFixThresholds(parameters, logsWriter),
 		fixThresholds:   decodeFixThresholds(parameters, logsWriter),
 		repoDirs:        readRepositoryDirsFromJobOutput(parameters),
@@ -193,7 +215,7 @@ func (rs *RunReviewStage) Run(parameters map[string]interface{}, logsWriter io.W
 		shadowEffort: readShadowEffort(parameters, logsWriter),
 	}
 	stage.setReviewBases(readReviewBasesFromJobOutput(parameters))
-	return stage.run()
+	return stage
 }
 
 // adoptCacheVolume takes over the Step's dependency cache for the stage, and

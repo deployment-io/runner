@@ -29,7 +29,12 @@ import (
 // (see deployment-server/cmd/methods/oauth.go). This command is thin:
 // per-repo loop over RepositoryEntries, RPC call when HasChanges, merge,
 // done.
-type OpenPullRequest struct{}
+type OpenPullRequest struct {
+	// pullRequests and taskPreviews are handed to taskOpenPR. Nil means the
+	// runner client; only tests set them.
+	pullRequests pullRequestRPC
+	taskPreviews taskPreviewRPC
+}
 
 // Run is the runner-side entrypoint. Tasks-only; no non-Tasks branch.
 // MarkStepDone fires on error via the deferred cleanup; the success
@@ -62,6 +67,8 @@ func (opr *OpenPullRequest) Run(parameters map[string]interface{}, logsWriter io
 		review:       readReviewFromJobOutput(parameters),
 		qa:           readQAFromJobOutput(parameters),
 		continued:    readContinuedFromJobOutput(parameters),
+		pullRequests: opr.pullRequests,
+		taskPreviews: opr.taskPreviews,
 	}
 	prOutputs, err := opener.openAll(hasChangesByIndex)
 	if err != nil {
