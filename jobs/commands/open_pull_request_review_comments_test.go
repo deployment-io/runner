@@ -111,6 +111,10 @@ type stubPullRequestRPC struct {
 	reviewErr error
 }
 
+func (s *stubPullRequestRPC) GetOpenPullRequestForBranch(string, string, string, string) (oauth.GetOpenPullRequestForBranchDtoV1, error) {
+	return oauth.GetOpenPullRequestForBranchDtoV1{}, nil
+}
+
 func (s *stubPullRequestRPC) OpenPullRequest(string, oauth.OpenPullRequestArgsV1) (oauth.OpenPullRequestDtoV1, error) {
 	return oauth.OpenPullRequestDtoV1{URL: "https://github.com/acme/api/pull/7", Number: 7}, nil
 }

@@ -32,6 +32,10 @@ type startUpHarness struct {
 	params   map[string]interface{}
 	// chowned is every directory handed to the agentbox user, in order.
 	chowned []string
+	// fromBase runs the Task's first Step with no open pull request instead:
+	// every repository starts from its base branch, and nothing is pushed to
+	// the Task branch beforehand.
+	fromBase bool
 }
 
 const (
@@ -84,6 +88,9 @@ func (h *startUpHarness) run(sources []tasks.StartUpBumpSourceV1) error {
 	h.t.Helper()
 	h.stepTips = nil
 	for _, e := range h.entries {
+		if h.fromBase {
+			break
+		}
 		repo := strings.TrimPrefix(e.CloneURL, h.host.URL+"/")
 		h.stepTips = append(h.stepTips, h.host.Commit(repo, bumpBranch, map[string]string{"feature.txt": "step 0\n"}))
 	}
@@ -100,7 +107,11 @@ func (h *startUpHarness) run(sources []tasks.StartUpBumpSourceV1) error {
 	} {
 		_ = jobs.SetParameterValue(h.params, k, v)
 	}
-	_ = jobs.SetParameterValue(h.params, parameters_enums.StepIndex, int64(1))
+	step := int64(1)
+	if h.fromBase {
+		step = 0
+	}
+	_ = jobs.SetParameterValue(h.params, parameters_enums.StepIndex, step)
 	if sources != nil {
 		_ = jobs.SetParameterValue(h.params, parameters_enums.StartUpBumpSources, mustJSON(h.t, sources))
 	}
@@ -115,6 +126,9 @@ func (h *startUpHarness) run(sources []tasks.StartUpBumpSourceV1) error {
 		h.t.Errorf("the log holds a token:\n%s", log)
 	}
 	for i, e := range h.entries {
+		if h.fromBase {
+			break
+		}
 		if tip := h.host.Git(strings.TrimPrefix(e.CloneURL, h.host.URL+"/"), "rev-parse", bumpBranch); tip != h.stepTips[i] {
 			h.t.Errorf("%s's branch was pushed: %s, was %s", e.Name, tip, h.stepTips[i])
 		}

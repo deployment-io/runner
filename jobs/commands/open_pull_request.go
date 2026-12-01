@@ -21,7 +21,9 @@ import (
 // Step Job sequence: opens PRs across all repos with HasChanges=true
 // (set by CommitAndPush in this same Job's accumulated JobOutput),
 // merges per-repo PR URL + number back into the JobOutput repositories
-// block, and triggers MarkStepDone on success.
+// block, and triggers MarkStepDone on success. The open pull request of a
+// repo this run continued but pushed nothing to is updated too (see
+// updateUnchangedPR).
 //
 // Provider REST calls happen server-side via the OpenPullRequestV1 RPC
 // (see deployment-server/cmd/methods/oauth.go). This command is thin:
@@ -59,6 +61,7 @@ func (opr *OpenPullRequest) Run(parameters map[string]interface{}, logsWriter io
 		verifyResult: readVerifyResultFromJobOutput(parameters),
 		review:       readReviewFromJobOutput(parameters),
 		qa:           readQAFromJobOutput(parameters),
+		continued:    readContinuedFromJobOutput(parameters),
 	}
 	prOutputs, err := opener.openAll(hasChangesByIndex)
 	if err != nil {
@@ -96,6 +99,11 @@ type taskOpenPR struct {
 	// run, in which case the body has no QA line. It is advisory: it never
 	// touches needsFixes, the title or the draft state.
 	qa *qaOutput
+	// continued marks, by repository index, each repository that continued
+	// the existing Task branch (it has a review_base_sha or a
+	// review_base_error). Its open pull request is kept up to date even when
+	// this run pushed nothing to it: the review covered all of it.
+	continued map[int]bool
 	// pullRequests is the deployment-server RPC surface this command uses.
 	// Nil means the runner client; tests substitute a stub.
 	pullRequests pullRequestRPC
@@ -119,10 +127,11 @@ func (opr *taskOpenPR) previewRPC() taskPreviewRPC {
 	return client.Get()
 }
 
-// pullRequestRPC is the part of the runner client that opens pull requests and
-// posts review comments on them.
+// pullRequestRPC is the part of the runner client that opens pull requests,
+// looks up a branch's pull request and posts review comments on them.
 type pullRequestRPC interface {
 	OpenPullRequest(organizationID string, args oauth.OpenPullRequestArgsV1) (oauth.OpenPullRequestDtoV1, error)
+	GetOpenPullRequestForBranch(organizationID, installationID, repoName, headBranch string) (oauth.GetOpenPullRequestForBranchDtoV1, error)
 	PostPullRequestReview(organizationID string, args oauth.PostPullRequestReviewArgsV1) (oauth.PostPullRequestReviewDtoV1, error)
 }
 
@@ -133,17 +142,27 @@ func (opr *taskOpenPR) rpc() pullRequestRPC {
 	return client.Get()
 }
 
-// openAll iterates the Job's repositories. Skips repos where
-// CommitAndPush set HasChanges=false (clean working dir, no commit
-// pushed, no PR to open). Per-repo errors abort — partial PR opening
-// across a multi-repo Task leaves an inconsistent state and the Step
-// Job is treated as a unit.
+// openAll iterates the Job's repositories. A repo where CommitAndPush set
+// HasChanges=false (clean working dir, no commit pushed) gets no pull request
+// opened — but when it continued the existing Task branch, its open pull
+// request was reviewed whole, and is brought up to date by
+// updateUnchangedPR. Per-repo errors on a repo this run pushed to abort —
+// partial PR opening across a multi-repo Task leaves an inconsistent state
+// and the Step Job is treated as a unit.
 func (opr *taskOpenPR) openAll(hasChangesByIndex map[int]bool) ([]repoOutput, error) {
 	opr.emitEvent(stageStartedEvent(tasks.TaskEventStagePR, 0, prStartedNow))
+	pushedAny := false
+	for idx := range opr.ctx.Entries {
+		pushedAny = pushedAny || hasChangesByIndex[idx]
+	}
 	outputs := make([]repoOutput, 0, len(opr.ctx.Entries))
 	for idx, entry := range opr.ctx.Entries {
 		if !hasChangesByIndex[idx] {
-			io.WriteString(opr.logsWriter, fmt.Sprintf("No changes in repo %s — skipping PR open\n", entry.Name))
+			if opr.continued[idx] {
+				opr.updateUnchangedPR(idx, entry, pushedAny)
+			} else {
+				io.WriteString(opr.logsWriter, fmt.Sprintf("No changes in repo %s — skipping PR open\n", entry.Name))
+			}
 			outputs = append(outputs, repoOutput{Index: idx, Name: entry.Name, HasChanges: false})
 			continue
 		}
@@ -157,6 +176,40 @@ func (opr *taskOpenPR) openAll(hasChangesByIndex map[int]bool) ([]repoOutput, er
 	}
 	opr.emitEvent(stageFinishedEvent(tasks.TaskEventStagePR, prStageOutcome(opr.prsOpened, opr.prsUpdated, nil)))
 	return outputs, nil
+}
+
+// updateUnchangedPR brings the open pull request of a repository this run
+// pushed nothing to, but that continued the Task branch, in line with the
+// Task's others: the review covered the whole pull request, so its findings —
+// and a must-fix finding a re-run resolved elsewhere — concern it too.
+//
+// Only an OPEN pull request is touched, so one closed or merged during the run
+// is never opened again. When this run pushed to some repository, it gets the
+// same title, description and comments as the others (openOne). When it pushed
+// to none, the new description would only say that nothing changed, so it
+// keeps its own and gets the inline review comments alone.
+//
+// NEVER FAILS THE STEP: every error is logged and the next repository is
+// handled. The repository's Job output entry stays has_changes false.
+func (opr *taskOpenPR) updateUnchangedPR(idx int, entry tasks.RepositoryEntry, pushedAny bool) {
+	pr, err := opr.rpc().GetOpenPullRequestForBranch(opr.ctx.OrganizationID, entry.InstallationID, entry.Name, opr.ctx.BranchName)
+	switch {
+	case err != nil:
+		io.WriteString(opr.logsWriter, fmt.Sprintf("No changes in repo %s — could not look up its pull request, leaving it as it is: %s\n", entry.Name, err))
+		return
+	case !pr.Found || pr.State != "open":
+		io.WriteString(opr.logsWriter, fmt.Sprintf("No changes in repo %s — it has no open pull request, leaving it as it is\n", entry.Name))
+		return
+	}
+	if !pushedAny {
+		io.WriteString(opr.logsWriter, fmt.Sprintf("No changes in repo %s — posting the review's comments on its PR #%d\n", entry.Name, pr.PRNumber))
+		opr.postReviewComments(idx, entry, pr.PRNumber)
+		return
+	}
+	io.WriteString(opr.logsWriter, fmt.Sprintf("No changes in repo %s — updating its PR #%d with the Task's review\n", entry.Name, pr.PRNumber))
+	if _, err := opr.openOne(idx, entry); err != nil {
+		io.WriteString(opr.logsWriter, fmt.Sprintf("warning: could not update the pull request for repo %s: %s\n", entry.Name, err))
+	}
 }
 
 // emitEvent queues one of the pull-request stage's progress events.
@@ -795,6 +848,28 @@ func readVerifyResultFromJobOutput(parameters map[string]interface{}) *verifyRes
 		return nil
 	}
 	return data.Agent.VerifyResult
+}
+
+// readContinuedFromJobOutput marks, by repository index, each repository
+// CheckoutRepository recorded as having continued the existing Task branch: one
+// with a review_base_sha or a review_base_error. Empty on a missing or
+// malformed payload, which leaves every unchanged repository alone.
+func readContinuedFromJobOutput(parameters map[string]interface{}) map[int]bool {
+	out := map[int]bool{}
+	existing, err := jobs.GetParameterValue[string](parameters, parameters_enums.JobOutput)
+	if err != nil || len(existing) == 0 {
+		return out
+	}
+	var data jobOutputData
+	if err := json.Unmarshal([]byte(existing), &data); err != nil {
+		return out
+	}
+	for _, bc := range data.BaseCommits {
+		if bc.ReviewBaseSHA != "" || bc.ReviewBaseError != "" {
+			out[bc.Index] = true
+		}
+	}
+	return out
 }
 
 // readHasChangesFromJobOutput pulls the per-repo HasChanges flags that

@@ -57,7 +57,6 @@ func (s *qaStage) newFixStage(failed []qaCriterion, findings []reviewFindingOutp
 		participation:   readReviewParticipation(s.parameters, io.Discard),
 		thresholds:      decodeMustFixThresholds(s.parameters, io.Discard),
 		fixThresholds:   decodeFixThresholds(s.parameters, io.Discard),
-		baseCommits:     readBaseCommitsFromJobOutput(s.parameters),
 		repoDirs:        readRepositoryDirsFromJobOutput(s.parameters),
 		deadline:        s.deadline,
 		stopSignal:      s.stopSignal,
@@ -69,6 +68,7 @@ func (s *qaStage) newFixStage(failed []qaCriterion, findings []reviewFindingOutp
 			return buildQAFixPrompt(stepPrompt, description, failed, findings)
 		},
 	}
+	rs.setReviewBases(readReviewBasesFromJobOutput(s.parameters))
 	rs.reviewerParams, rs.reviewerFailure = reviewerParameters(s.parameters)
 	if s.runFix != nil {
 		rs.runFix = func([]reviewFindingOutput) error {
