@@ -476,9 +476,11 @@ type jobOutputData struct {
 	Agent         *agentOutput `json:"agent,omitempty"`
 	Repositories  []repoOutput `json:"repositories,omitempty"`
 	// BaseCommits is each repository's commit at checkout, recorded by
-	// CheckoutRepository before any agent could move it. The Review stage
-	// diffs against these; see recordBaseCommit for why HEAD at review time
-	// is not a substitute.
+	// CheckoutRepository before any agent could move it, and — for a
+	// repository that continued an open pull request — its review base. The
+	// Review stage and QA compare against the review base when there is one
+	// and the start commit otherwise (readReviewBasesFromJobOutput); see
+	// recordBaseCommit for why HEAD at review time is not a substitute.
 	BaseCommits []baseCommitOutput `json:"base_commits,omitempty"`
 	// StartUpBumps is every target of the start-up bump CheckoutRepository
 	// made before the agent ran: the Task's repositories bumped to the
@@ -560,7 +562,8 @@ const (
 	costSourceEstimated = "estimated"
 )
 
-// baseCommitOutput is one repository's start-of-run commit.
+// baseCommitOutput is one repository's start-of-run commit, and its review
+// base when it continued the existing Task branch.
 //
 // Index is the position in Task.Repositories — the stable identifier every
 // other block in this envelope merges on. Dir is the directory name relative
@@ -571,6 +574,15 @@ type baseCommitOutput struct {
 	Name      string `json:"name,omitempty"`
 	Dir       string `json:"dir,omitempty"`
 	CommitSHA string `json:"commit_sha,omitempty"`
+	// ReviewBaseSHA is set only on a repository that continued the existing
+	// Task branch: where that branch left its base branch, the merge base of
+	// CommitSHA and origin's base branch (recordReviewBase). Reviews and QA
+	// compare against it, so they cover the whole pull request.
+	ReviewBaseSHA string `json:"review_base_sha,omitempty"`
+	// ReviewBaseError is set instead of ReviewBaseSHA on a continued
+	// repository whose merge base could not be found. No review runs while
+	// any repository has one, and QA counts the repository as changed.
+	ReviewBaseError string `json:"review_base_error,omitempty"`
 }
 
 // reviewFindingOutput mirrors agentbox's review finding, plus the one field

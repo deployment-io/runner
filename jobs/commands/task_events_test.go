@@ -897,6 +897,10 @@ func (r *eventsPullRequestRPC) OpenPullRequest(_ string, args oauth.OpenPullRequ
 	return r.replies[args.RepoName], nil
 }
 
+func (r *eventsPullRequestRPC) GetOpenPullRequestForBranch(string, string, string, string) (oauth.GetOpenPullRequestForBranchDtoV1, error) {
+	return oauth.GetOpenPullRequestForBranchDtoV1{}, nil
+}
+
 func (r *eventsPullRequestRPC) PostPullRequestReview(string, oauth.PostPullRequestReviewArgsV1) (oauth.PostPullRequestReviewDtoV1, error) {
 	return oauth.PostPullRequestReviewDtoV1{Posted: r.posted}, nil
 }

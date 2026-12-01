@@ -183,7 +183,6 @@ func (rs *RunReviewStage) Run(parameters map[string]interface{}, logsWriter io.W
 		participation:   participation,
 		thresholds:      decodeMustFixThresholds(parameters, logsWriter),
 		fixThresholds:   decodeFixThresholds(parameters, logsWriter),
-		baseCommits:     readBaseCommitsFromJobOutput(parameters),
 		repoDirs:        readRepositoryDirsFromJobOutput(parameters),
 		deadline:        time.Now().Add(reviewStageBudget),
 		stopSignal:      rs.stopSignal,
@@ -193,6 +192,7 @@ func (rs *RunReviewStage) Run(parameters map[string]interface{}, logsWriter io.W
 		// run_review_stage_shadow.go).
 		shadowEffort: readShadowEffort(parameters, logsWriter),
 	}
+	stage.setReviewBases(readReviewBasesFromJobOutput(parameters))
 	return stage.run()
 }
 
@@ -260,7 +260,15 @@ type reviewStage struct {
 	// was absent — a Job from an older control plane — and the fix thresholds
 	// are the hold thresholds, exactly today's behaviour. See fixThresholdsOrHold.
 	fixThresholds map[uint]uint
-	baseCommits   map[string]string
+	// baseCommits is what each repository is reviewed against (REVIEW_BASE_COMMITS):
+	// see reviewBases.commits.
+	baseCommits map[string]string
+	// runBaseCommits is REVIEW_RUN_BASE_COMMITS, sent to round 1 only, or nil;
+	// see reviewBases.runCommits.
+	runBaseCommits map[string]string
+	// reviewBaseError is the first review_base_error, or "". While it is set
+	// every review run fails with it as its reason and no container starts.
+	reviewBaseError string
 	// repoDirs is EVERY checked-out repository directory, including one with
 	// no recorded start commit (a new, empty repository). The fix run's undo
 	// copies all of them: a repository missing from the copy would keep a
@@ -484,7 +492,7 @@ func (s *reviewStage) fixRound(mustFix []reviewFindingOutput) error {
 // must reach the outer loop's stop path, and a restore that did not work — see
 // attemptFix.
 func (s *reviewStage) run() (map[string]interface{}, error) {
-	if len(s.baseCommits) == 0 {
+	if len(s.baseCommits) == 0 && s.reviewBaseError == "" {
 		// No baseline means no diff, and a review of no diff would report a
 		// clean bill of health for work it never saw. Record that and let the
 		// Step proceed exactly as it would have without this stage.
@@ -1551,11 +1559,31 @@ func decodeFixThresholds(parameters map[string]interface{}, logsWriter io.Writer
 	return out
 }
 
-// readBaseCommitsFromJobOutput pulls the base_commits block CheckoutRepository
-// wrote, keyed by the directory path relative to /work — which is how the
-// review container sees each repository.
-func readBaseCommitsFromJobOutput(parameters map[string]interface{}) map[string]string {
-	out := map[string]string{}
+// reviewBases is what every review run compares against, read once from the
+// base_commits block CheckoutRepository wrote (readReviewBasesFromJobOutput).
+type reviewBases struct {
+	// commits is REVIEW_BASE_COMMITS: per directory relative to /work, the
+	// review base when the repository continued an open pull request, and its
+	// start commit otherwise. A repository with neither is left out.
+	commits map[string]string
+	// runCommits is REVIEW_RUN_BASE_COMMITS: per directory in commits, the
+	// commit this run started from. Nil unless some repository has a review
+	// base — a run that continued no pull request sends none.
+	runCommits map[string]string
+	// err is the first review_base_error in work-dir order, or "". While it
+	// is set no review runs (reviewSpawnEnvWithEffort).
+	err string
+}
+
+// readReviewBasesFromJobOutput is the one reader of base_commits for reviews:
+// the Review stage and the review of a QA fix both build their reviewStage
+// from it.
+//
+// A repository with a review_base_error never falls back to its start commit:
+// a review of only this run's part of the pull request would look like a
+// review of all of it.
+func readReviewBasesFromJobOutput(parameters map[string]interface{}) reviewBases {
+	out := reviewBases{commits: map[string]string{}}
 	existing, err := jobs.GetParameterValue[string](parameters, parameters_enums.JobOutput)
 	if err != nil || len(existing) == 0 {
 		return out
@@ -1564,13 +1592,42 @@ func readBaseCommitsFromJobOutput(parameters map[string]interface{}) map[string]
 	if err := json.Unmarshal([]byte(existing), &data); err != nil {
 		return out
 	}
-	for _, bc := range data.BaseCommits {
-		if bc.Dir == "" || bc.CommitSHA == "" {
+	entries := append([]baseCommitOutput(nil), data.BaseCommits...)
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Index < entries[j].Index })
+	continued := false
+	for _, bc := range entries {
+		if bc.ReviewBaseError != "" && out.err == "" {
+			out.err = bc.ReviewBaseError
+		}
+		if bc.ReviewBaseSHA != "" {
+			continued = true
+		}
+	}
+	for _, bc := range entries {
+		if bc.Dir == "" || bc.CommitSHA == "" || bc.ReviewBaseError != "" {
 			continue
 		}
-		out[bc.Dir] = bc.CommitSHA
+		out.commits[bc.Dir] = bc.CommitSHA
+		if bc.ReviewBaseSHA != "" {
+			out.commits[bc.Dir] = bc.ReviewBaseSHA
+		}
+	}
+	if continued {
+		out.runCommits = map[string]string{}
+		for _, bc := range entries {
+			if _, ok := out.commits[bc.Dir]; ok {
+				out.runCommits[bc.Dir] = bc.CommitSHA
+			}
+		}
 	}
 	return out
+}
+
+// setReviewBases gives the stage what its review runs compare against.
+func (s *reviewStage) setReviewBases(bases reviewBases) {
+	s.baseCommits = bases.commits
+	s.runBaseCommits = bases.runCommits
+	s.reviewBaseError = bases.err
 }
 
 // mergeReviewIntoJobOutput writes the review block onto the accumulated
@@ -1624,7 +1681,7 @@ func (s *reviewStage) stopRequested() bool {
 
 // readRepositoryDirsFromJobOutput returns every checked-out repository
 // directory recorded in the Job output, whether or not a start commit was
-// recorded for it. readBaseCommitsFromJobOutput keeps only the ones with a
+// recorded for it. readReviewBasesFromJobOutput keeps only the ones with a
 // commit — the review needs a baseline to diff against — but the fix run's
 // undo has to cover every directory a fix run could have edited.
 func readRepositoryDirsFromJobOutput(parameters map[string]interface{}) []string {

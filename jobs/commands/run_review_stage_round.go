@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -243,7 +244,15 @@ func (s *reviewStage) reviewSpawnEnv(round int) ([]string, error) {
 // reviewSpawnEnvWithEffort is reviewSpawnEnv with an explicit REVIEW_EFFORT
 // ("" sends none). The loop's rounds pass the effort their review level maps
 // to (loopEffort); the shadow review passes its own.
+//
+// EVERY review run's environment is built here — each loop round, the shadow
+// review and the round after a QA fix — so this is where a missing review
+// base stops them all: the error is the run's failure reason, and no
+// container starts.
 func (s *reviewStage) reviewSpawnEnvWithEffort(round int, effort string) ([]string, error) {
+	if s.reviewBaseError != "" {
+		return nil, errors.New(s.reviewBaseError)
+	}
 	env, err := buildAgentSpawnEnvVars(s.reviewerView(), s.logsWriter)
 	if err != nil {
 		return nil, err
@@ -251,6 +260,17 @@ func (s *reviewStage) reviewSpawnEnvWithEffort(round int, effort string) ([]stri
 	baseCommits, err := json.Marshal(s.baseCommits)
 	if err != nil {
 		return nil, fmt.Errorf("error encoding the review base commits: %s", err)
+	}
+	// Only round 1 — the shadow review runs as round 1 too — is told where
+	// this run started, and only when some repository continued an open
+	// pull request.
+	runBaseCommits := ""
+	if round == 1 && s.runBaseCommits != nil {
+		encoded, err := json.Marshal(s.runBaseCommits)
+		if err != nil {
+			return nil, fmt.Errorf("error encoding the review run base commits: %s", err)
+		}
+		runBaseCommits = string(encoded)
 	}
 	openFindings, err := s.openSentBackEnvValue(round)
 	if err != nil {
@@ -264,14 +284,15 @@ func (s *reviewStage) reviewSpawnEnvWithEffort(round int, effort string) ([]stri
 		fixDiffs = s.roundFixDiffs
 	}
 	return applyReviewEnv(env, reviewEnvInputs{
-		spec:         spec,
-		passes:       reviewPasses,
-		baseCommits:  string(baseCommits),
-		round:        round,
-		openFindings: openFindings,
-		verifyResult: s.verifyResultEnvValue(),
-		effort:       effort,
-		fixDiffs:     fixDiffs,
+		spec:           spec,
+		passes:         reviewPasses,
+		baseCommits:    string(baseCommits),
+		runBaseCommits: runBaseCommits,
+		round:          round,
+		openFindings:   openFindings,
+		verifyResult:   s.verifyResultEnvValue(),
+		effort:         effort,
+		fixDiffs:       fixDiffs,
 	}), nil
 }
 
@@ -505,7 +526,10 @@ type reviewEnvInputs struct {
 	spec        string
 	passes      string
 	baseCommits string
-	round       int
+	// runBaseCommits is the JSON REVIEW_RUN_BASE_COMMITS payload, or "" for a
+	// round that is sent none — see reviewSpawnEnvWithEffort.
+	runBaseCommits string
+	round          int
 	// openFindings is the JSON REVIEW_OPEN_FINDINGS payload, or "" for a round
 	// that is sent none — see openSentBackEnvValue.
 	openFindings string
@@ -534,7 +558,7 @@ func applyReviewEnv(env []string, in reviewEnvInputs) []string {
 	for _, kv := range env {
 		key, _, _ := strings.Cut(kv, "=")
 		switch key {
-		case "STEP_PROMPT", "PREVIOUS_STEPS_SUMMARY", "AGENT_MODE", "MAX_TURNS", "REVIEW_OPEN_FINDINGS", "REVIEW_VERIFY_RESULT", "REVIEW_EFFORT", "REVIEW_FIX_DIFFS":
+		case "STEP_PROMPT", "PREVIOUS_STEPS_SUMMARY", "AGENT_MODE", "MAX_TURNS", "REVIEW_OPEN_FINDINGS", "REVIEW_VERIFY_RESULT", "REVIEW_EFFORT", "REVIEW_FIX_DIFFS", "REVIEW_RUN_BASE_COMMITS":
 			continue
 		case agentMCPSocketEnvVar:
 			// Review needs no runner tools, and the review spawn mounts no
@@ -587,6 +611,13 @@ func applyReviewEnv(env []string, in reviewEnvInputs) []string {
 	// value can never point a round at some other run's files.
 	if in.fixDiffs != "" {
 		out = append(out, "REVIEW_FIX_DIFFS="+in.fixDiffs)
+	}
+	// Absent unless round 1 of a run that continued an open pull request;
+	// stripped above so an inherited value can never name some other run's
+	// start. An agentbox that predates it ignores it and still reviews the
+	// whole change, since REVIEW_BASE_COMMITS already holds the review bases.
+	if in.runBaseCommits != "" {
+		out = append(out, "REVIEW_RUN_BASE_COMMITS="+in.runBaseCommits)
 	}
 	return out
 }

@@ -828,7 +828,7 @@ func TestRepositoryDirsIncludeOnesWithNoStartCommit(t *testing.T) {
 	if len(got) != 2 || got[1] != "1-acme/new" {
 		t.Errorf("repository dirs = %v, want both, including the one with no start commit", got)
 	}
-	if bc := readBaseCommitsFromJobOutput(parameters); len(bc) != 1 {
+	if bc := readReviewBasesFromJobOutput(parameters).commits; len(bc) != 1 {
 		t.Errorf("base commits = %v; the review baseline must still skip a repository with no commit", bc)
 	}
 }

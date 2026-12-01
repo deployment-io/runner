@@ -27,7 +27,9 @@ import (
 // App installation don't trigger redundant refresh RPCs. When upstream Tasks
 // merged libraries the Task's repositories require (StartUpBumpSources), each
 // repository is bumped to them right after its checkout, before its base
-// commit is recorded (checkout_start_up_bump.go).
+// commit is recorded (checkout_start_up_bump.go). A repository that continued
+// the existing Task branch also records its review base there: where the
+// branch left its base branch (recordReviewBase).
 func (cr *CheckoutRepository) runForTask(parameters map[string]interface{}, logsWriter io.Writer) (map[string]interface{}, error) {
 	ctx, err := commandUtils.ParseTaskJobContext(parameters)
 	if err != nil {
@@ -56,17 +58,25 @@ func (cr *CheckoutRepository) runForTask(parameters map[string]interface{}, logs
 	for idx, entry := range ctx.Entries {
 		repoDir := commandUtils.GetTaskRepositoryDir(ctx.OrganizationID, ctx.TaskID, idx, entry.Name)
 		io.WriteString(logsWriter, fmt.Sprintf("Checking out repo %s into %s\n", entry.Name, repoDir))
-		if err := tc.checkoutOne(repoDir, entry); err != nil {
+		continued, err := tc.checkoutOne(repoDir, entry)
+		if err != nil {
 			return parameters, fmt.Errorf("error checking out repo %s: %s", entry.Name, err)
 		}
-		// The start-up bump goes before the base commit, so the Review
-		// stage's diff and QA see only the agent's change.
+		// The start-up bump goes before the base commit, so on a run that
+		// starts from the base branch the Review stage's diff and QA see
+		// only the agent's change. On a continued branch the review base
+		// is older than the bump, and the bump is reviewed with the rest
+		// of the pull request.
 		if err := startUp.bump(idx, repoDir); err != nil {
 			return parameters, fmt.Errorf("error checking out repo %s: %s", entry.Name, err)
 		}
 		// Read after the bump, so the lines match the checkout the agent gets.
 		vendorLines = append(vendorLines, vendorHintLines(repoDirRelativeToWorkDir(repoDir, baseDir), repoDir)...)
-		baseCommits = append(baseCommits, recordBaseCommit(idx, entry.Name, repoDir, baseDir, logsWriter))
+		baseCommit := recordBaseCommit(idx, entry.Name, repoDir, baseDir, logsWriter)
+		if continued {
+			recordReviewBase(&baseCommit, entry.BaseBranch, repoDir, logsWriter)
+		}
+		baseCommits = append(baseCommits, baseCommit)
 	}
 	emitTaskEventForJob(ctx, jobID, logsWriter, checkoutDoneEvent(ctx.Entries))
 	if err := mergeBaseCommitsIntoJobOutput(parameters, baseCommits); err != nil {
@@ -81,13 +91,17 @@ func (cr *CheckoutRepository) runForTask(parameters map[string]interface{}, logs
 }
 
 // recordBaseCommit captures the commit this repository is at RIGHT NOW, the
-// moment after checkout and before any agent can move it.
+// moment after checkout and before any agent can move it: the commit the run
+// started from.
 //
 // The timing is the whole point. The Review stage diffs each repository
-// against this commit, and HEAD at review time is NOT a substitute: an
-// implementer committing its own work is explicitly supported, and on that
-// path HEAD already contains the change, so a diff against it would be empty
-// and the review would pass work it never saw.
+// against this commit — or, for a repository that continued an open pull
+// request, against its review base (recordReviewBase) — and tells the
+// reviewer where this run started from it. HEAD at review time is NOT a
+// substitute for either: an implementer committing its own work is
+// explicitly supported, and on that path HEAD already contains the change,
+// so a diff against it would be empty and the review would pass work it
+// never saw.
 //
 // Keyed by BOTH index and directory path: the index is the stable identifier
 // the rest of the JobOutput envelope uses (repo names collide across orgs),
@@ -108,6 +122,65 @@ func recordBaseCommit(idx int, name, repoDir, baseDir string, logsWriter io.Writ
 	// the review reports that it could not diff it, and nothing fails.
 	io.WriteString(logsWriter, fmt.Sprintf("warning: could not record the base commit for repo %s: %s\n", name, err))
 	return out
+}
+
+// recordReviewBase records, on a repository that continued the existing Task
+// branch, where that branch left its base branch: the merge base of the
+// run's start commit and origin's base branch, as the pull request's page
+// compares. Reviewing against it covers everything the pull request changes,
+// not only what this run changed.
+//
+// Not the first run's start commit: after "Update branch" merges the base
+// branch in, a diff against that would also show the base branch's own
+// changes. The merge base moves with the merge (or a rebase), and leaves
+// them out.
+//
+// Recorded here, beside commit_sha, and never worked out again later: the
+// agent can change the repository's refs and git config. When it cannot be
+// found, review_base_error says so instead — the review then does not run,
+// rather than look like a full review of part of the change. Never fails the
+// Step.
+func recordReviewBase(out *baseCommitOutput, baseBranch, repoDir string, logsWriter io.Writer) {
+	sha, err := findReviewBase(out.CommitSHA, baseBranch, repoDir)
+	if err == nil {
+		out.ReviewBaseSHA = sha
+		return
+	}
+	out.ReviewBaseError = fmt.Sprintf("couldn't find where %s's Task branch left %s, so the whole change can't be reviewed", out.Name, baseBranch)
+	io.WriteString(logsWriter, fmt.Sprintf("warning: %s: %s\n", out.ReviewBaseError, err))
+}
+
+// findReviewBase is the merge base of commitSHA and refs/remotes/origin/<baseBranch>,
+// through go-git rather than the git command, as the rest of the checkout. Of
+// several merge bases, the first is taken.
+func findReviewBase(commitSHA, baseBranch, repoDir string) (string, error) {
+	if commitSHA == "" {
+		return "", fmt.Errorf("no start commit was recorded")
+	}
+	repository, err := git.PlainOpen(repoDir)
+	if err != nil {
+		return "", err
+	}
+	baseRef, err := repository.Reference(plumbing.NewRemoteReferenceName("origin", baseBranch), true)
+	if err != nil {
+		return "", fmt.Errorf("resolving origin/%s: %s", baseBranch, err)
+	}
+	head, err := repository.CommitObject(plumbing.NewHash(commitSHA))
+	if err != nil {
+		return "", fmt.Errorf("reading commit %s: %s", commitSHA, err)
+	}
+	base, err := repository.CommitObject(baseRef.Hash())
+	if err != nil {
+		return "", fmt.Errorf("reading origin/%s at %s: %s", baseBranch, baseRef.Hash(), err)
+	}
+	bases, err := head.MergeBase(base)
+	if err != nil {
+		return "", err
+	}
+	if len(bases) == 0 {
+		return "", fmt.Errorf("%s and origin/%s share no commit", commitSHA, baseBranch)
+	}
+	return bases[0].Hash.String(), nil
 }
 
 // repoDirRelativeToWorkDir is the repository's path AS THE CONTAINER SEES IT:
@@ -211,20 +284,33 @@ func (tc *taskCheckout) shouldUseExistingTaskBranch(entry tasks.RepositoryEntry)
 }
 
 // checkoutOne clones one repo and positions it on the right branch for the
-// current Step.
-func (tc *taskCheckout) checkoutOne(repoDir string, entry tasks.RepositoryEntry) error {
+// current Step. continued reports that it checked out the existing Task
+// branch (fetchAndCheckoutTaskBranch), whatever the Step index, rather than
+// starting from the base branch.
+func (tc *taskCheckout) checkoutOne(repoDir string, entry tasks.RepositoryEntry) (continued bool, err error) {
 	token, err := tc.getToken(entry.InstallationID)
 	if err != nil {
-		return fmt.Errorf("error getting installation token: %s", err)
+		return false, fmt.Errorf("error getting installation token: %s", err)
 	}
 	repository, token, err := tc.cloneWithRetry(repoDir, entry, token)
 	if err != nil {
-		return err
+		return false, err
 	}
 	worktree, err := repository.Worktree()
 	if err != nil {
-		return fmt.Errorf("error getting worktree: %s", err)
+		return false, fmt.Errorf("error getting worktree: %s", err)
 	}
+	continued, err = tc.positionOnBranch(repository, worktree, entry, token)
+	if err != nil {
+		return false, err
+	}
+	return continued, finishCheckout(repository, repoDir, entry)
+}
+
+// positionOnBranch checks out the branch the current Step works on, and
+// reports whether that was the existing Task branch (true) or a new one off
+// the base branch (false).
+func (tc *taskCheckout) positionOnBranch(repository *git.Repository, worktree *git.Worktree, entry tasks.RepositoryEntry, token string) (bool, error) {
 	if tc.ctx.StepIndex == 0 {
 		// First-Step path. For a fresh first run, branch off base and
 		// create the task branch locally. For a re-run, the dashboard
@@ -236,22 +322,17 @@ func (tc *taskCheckout) checkoutOne(repoDir string, entry tasks.RepositoryEntry)
 		// verified work.
 		useExisting, err := tc.shouldUseExistingTaskBranch(entry)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if useExisting {
-			if err := tc.fetchAndCheckoutTaskBranch(repository, worktree, entry, token); err != nil {
-				return err
-			}
-		} else {
-			if err := checkoutBaseBranchAndCreateTaskBranch(worktree, entry.BaseBranch, tc.ctx.BranchName); err != nil {
-				return err
-			}
-		}
-	} else {
-		if err := tc.fetchAndCheckoutTaskBranch(repository, worktree, entry, token); err != nil {
-			return err
+		if !useExisting {
+			return false, checkoutBaseBranchAndCreateTaskBranch(worktree, entry.BaseBranch, tc.ctx.BranchName)
 		}
 	}
+	return true, tc.fetchAndCheckoutTaskBranch(repository, worktree, entry, token)
+}
+
+// finishCheckout scrubs and chowns a positioned checkout.
+func finishCheckout(repository *git.Repository, repoDir string, entry tasks.RepositoryEntry) error {
 	// Make sure .git/config holds no installation token before the agent
 	// runs: clones no longer embed it, but a reused repository directory may
 	// still carry one. commit_and_push authenticates with its own token via

@@ -115,7 +115,10 @@ func (s *qaStage) logUnchangedInStack(changed, static, backends []string) {
 }
 
 // changedRepositories is every repository directory whose working tree differs
-// from its start-of-run commit, in work-dir order.
+// from its review's base, in work-dir order: the review base of a repository
+// that continued an open pull request, so a change an earlier run made counts
+// even when this run changed nothing, and the start-of-run commit otherwise.
+// A repository whose review base could not be found counts as changed.
 //
 // The comparison is the WORKING TREE against the base commit, not against
 // HEAD, so a commit the agent made itself counts, and so do untracked files.
@@ -125,7 +128,16 @@ func (s *qaStage) logUnchangedInStack(changed, static, backends []string) {
 func (s *qaStage) changedRepositories(repos []baseCommitOutput) []string {
 	var changed []string
 	for _, repo := range repos {
-		same, err := s.treeMatchesBase(repo.Dir, repo.CommitSHA)
+		if repo.ReviewBaseError != "" {
+			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: could not tell whether %s changed (%s) — treating it as changed\n", repo.Dir, repo.ReviewBaseError))
+			changed = append(changed, repo.Dir)
+			continue
+		}
+		base := repo.CommitSHA
+		if repo.ReviewBaseSHA != "" {
+			base = repo.ReviewBaseSHA
+		}
+		same, err := s.treeMatchesBase(repo.Dir, base)
 		if err != nil {
 			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: could not tell whether %s changed (%s) — treating it as changed\n", repo.Dir, err))
 			changed = append(changed, repo.Dir)
@@ -158,7 +170,7 @@ func (s *qaStage) treeMatchesBase(dir, base string) (bool, error) {
 	if base != "" {
 		out, err := t.run(dir, root, nil, "rev-parse", "--verify", "--quiet", base+"^{tree}")
 		if err != nil {
-			return false, fmt.Errorf("the start-of-run commit %s cannot be read: %s", base, err)
+			return false, fmt.Errorf("the base commit %s cannot be read: %s", base, err)
 		}
 		baseTree = strings.TrimSpace(out)
 	}

@@ -844,7 +844,7 @@ func TestBaseCommitsRoundTripThroughJobOutput(t *testing.T) {
 		t.Fatalf("mergeBaseCommitsIntoJobOutput: %s", err)
 	}
 
-	got := readBaseCommitsFromJobOutput(parameters)
+	got := readReviewBasesFromJobOutput(parameters).commits
 	if got["0-acme/api"] != "abc123" {
 		t.Errorf("base commits = %v, want the recorded one", got)
 	}
