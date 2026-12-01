@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/deployment-io/deployment-runner-kit/enums/parameters_enums"
+	"github.com/deployment-io/deployment-runner-kit/jobs"
 	"github.com/deployment-io/deployment-runner-kit/oauth"
 	"github.com/deployment-io/deployment-runner-kit/tasks"
 	commandUtils "github.com/deployment-io/deployment-runner/jobs/commands/utils"
@@ -219,5 +222,83 @@ func TestReadContinuedFromJobOutput(t *testing.T) {
 	)
 	if got := readContinuedFromJobOutput(parameters); !reflect.DeepEqual(got, map[int]bool{0: true, 2: true}) {
 		t.Errorf("continued = %v", got)
+	}
+}
+
+// Run itself reads which repositories were continued from the Job output.
+func TestRunUpdatesTheContinuedRepositoriesItDidNotPushTo(t *testing.T) {
+	entries := []tasks.RepositoryEntry{
+		{Name: "acme/api", BaseBranch: "main", InstallationID: "inst-1"},
+		{Name: "acme/web", BaseBranch: "main", InstallationID: "inst-1"},
+		{Name: "acme/docs", BaseBranch: "main", InstallationID: "inst-1"},
+	}
+	output, err := json.Marshal(jobOutputData{
+		SchemaVersion: jobOutputSchemaVersion,
+		Repositories: []repoOutput{
+			{Index: 0, Name: "acme/api", HasChanges: true, CommitSHA: "a11", Branch: "tasks/x"},
+			{Index: 1, Name: "acme/web", HasChanges: false},
+			{Index: 2, Name: "acme/docs", HasChanges: false},
+		},
+		BaseCommits: []baseCommitOutput{
+			{Index: 0, Name: "acme/api", Dir: "0-acme/api", CommitSHA: "aaa", ReviewBaseSHA: "a00"},
+			{Index: 1, Name: "acme/web", Dir: "1-acme/web", CommitSHA: "bbb", ReviewBaseSHA: "b00"},
+			{Index: 2, Name: "acme/docs", Dir: "2-acme/docs", CommitSHA: "ccc"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The field's name on the wire, which CheckoutRepository writes: only
+	// acme/api's review base is a00.
+	if !strings.Contains(string(output), `"review_base_sha":"a00"`) {
+		t.Fatalf("the Job output does not carry acme/api's review_base_sha: %s", output)
+	}
+	repositories, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parameters := map[string]interface{}{}
+	jobs.SetParameterValue(parameters, parameters_enums.OrganizationIDNamespace, "org-1")
+	jobs.SetParameterValue(parameters, parameters_enums.TaskID, "task-1")
+	jobs.SetParameterValue(parameters, parameters_enums.TaskTitle, "My Task")
+	jobs.SetParameterValue[int64](parameters, parameters_enums.StepIndex, 0)
+	jobs.SetParameterValue(parameters, parameters_enums.TaskBranchName, "tasks/x")
+	jobs.SetParameterValue(parameters, parameters_enums.Repositories, string(repositories))
+	jobs.SetParameterValue(parameters, parameters_enums.JobOutput, string(output))
+
+	rpc := &unchangedPRRPC{branchPRs: map[string]oauth.GetOpenPullRequestForBranchDtoV1{
+		"acme/web":  {Found: true, State: "open", PRNumber: 11},
+		"acme/docs": {Found: true, State: "open", PRNumber: 12},
+	}}
+	opr := &OpenPullRequest{pullRequests: rpc, taskPreviews: stubPreviewLister{}}
+	out, err := opr.Run(parameters, io.Discard)
+	if err != nil {
+		t.Fatalf("Run: %s", err)
+	}
+	if !reflect.DeepEqual(rpc.lookups, []string{"acme/web"}) {
+		t.Errorf("lookups = %v, want only acme/web", rpc.lookups)
+	}
+	if got := rpc.openedRepos(); !reflect.DeepEqual(got, []string{"acme/api", "acme/web"}) {
+		t.Errorf("updated = %v, want acme/api then acme/web", got)
+	}
+	raw, err := jobs.GetParameterValue[string](out, parameters_enums.JobOutput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data jobOutputData
+	if err := json.Unmarshal([]byte(raw), &data); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]repoOutput{}
+	for _, r := range data.Repositories {
+		byName[r.Name] = r
+	}
+	if api := byName["acme/api"]; !api.HasChanges || api.PRNumber != 7 || api.PRURL != "https://github.com/acme/api/pull/7" {
+		t.Errorf("acme/api = %+v, want has_changes and its pull request", api)
+	}
+	for _, name := range []string{"acme/web", "acme/docs"} {
+		if r, ok := byName[name]; !ok || r.HasChanges || r.PRNumber != 0 || r.PRURL != "" {
+			t.Errorf("%s = %+v (present %v), want no changes and no pull request", name, r, ok)
+		}
 	}
 }
