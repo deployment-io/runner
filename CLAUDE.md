@@ -37,6 +37,14 @@ go test ./...
 TargetCloud=aws UserSecret=yourUserSecret UserKey=yourUserKey deployment-runner
 ```
 
+## What to test
+
+- Test behaviour that could break without anyone noticing: logic, ordering, error and failure paths, data passed between components (for example the server and the dashboard), and races such as a late answer replacing a newer one.
+- Don't add tests that only repeat fixed text, labels or styling, unless other code reads that text: API error messages a client compares, JSON keys, or prompt sections that something parses.
+- Extend existing tests and helpers before adding new files. Use one test over a table of cases instead of several near-identical tests.
+- Every new test must fail if the change it covers is undone.
+- If a Task's spec lists tests, follow the spec.
+
 ## Architecture
 
 ### Design Principles
