@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
@@ -133,6 +135,78 @@ func createEcrRepositoryIfNeeded(parameters map[string]interface{}, ecrClient *e
 	}
 
 	return ecrRepositoryUri, nil
+}
+
+// ecrLifecyclePolicyText is applied to a deployment's ECR repository when it
+// has no lifecycle policy. Every deploy pushes a commit-tagged image and
+// nothing else expires them. ECR requires the tagStatus "any" rule to carry
+// the highest rulePriority. If the rule values change, update the log line in
+// ensureEcrLifecyclePolicy.
+const ecrLifecyclePolicyText = `{
+  "rules": [
+    {
+      "rulePriority": 1,
+      "description": "Expire untagged images 1 day after push",
+      "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1},
+      "action": {"type": "expire"}
+    },
+    {
+      "rulePriority": 2,
+      "description": "Keep only the newest 20 images",
+      "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 20},
+      "action": {"type": "expire"}
+    }
+  ]
+}`
+
+const ecrLifecyclePolicyCallTimeout = 30 * time.Second
+
+// ecrLifecyclePolicyAPI is the part of *ecr.Client ensureEcrLifecyclePolicy
+// uses, so the step is testable without AWS.
+type ecrLifecyclePolicyAPI interface {
+	GetLifecyclePolicy(ctx context.Context, in *ecr.GetLifecyclePolicyInput, opts ...func(*ecr.Options)) (*ecr.GetLifecyclePolicyOutput, error)
+	PutLifecyclePolicy(ctx context.Context, in *ecr.PutLifecyclePolicyInput, opts ...func(*ecr.Options)) (*ecr.PutLifecyclePolicyOutput, error)
+}
+
+// ensureEcrLifecyclePolicy applies ecrLifecyclePolicyText to the repository
+// only when it has no lifecycle policy; an existing one (ours or a
+// customer's) is left as it is. Failures are logged and never fail the job.
+func ensureEcrLifecyclePolicy(ctx context.Context, api ecrLifecyclePolicyAPI, repositoryName string, logsWriter io.Writer) {
+	couldNotApply := func(err error) {
+		io.WriteString(logsWriter, fmt.Sprintf("Could not apply ECR lifecycle policy to %s: %s. Continuing.\n", repositoryName, err))
+	}
+
+	getCtx, cancelGet := context.WithTimeout(ctx, ecrLifecyclePolicyCallTimeout)
+	_, err := api.GetLifecyclePolicy(getCtx, &ecr.GetLifecyclePolicyInput{
+		RepositoryName: aws.String(repositoryName),
+	})
+	cancelGet()
+	if err == nil {
+		return
+	}
+	var notFound *ecrTypes.LifecyclePolicyNotFoundException
+	if !errors.As(err, &notFound) {
+		couldNotApply(err)
+		return
+	}
+
+	putCtx, cancelPut := context.WithTimeout(ctx, ecrLifecyclePolicyCallTimeout)
+	_, err = api.PutLifecyclePolicy(putCtx, &ecr.PutLifecyclePolicyInput{
+		RepositoryName:      aws.String(repositoryName),
+		LifecyclePolicyText: aws.String(ecrLifecyclePolicyText),
+	})
+	cancelPut()
+	if err != nil {
+		couldNotApply(err)
+		return
+	}
+	io.WriteString(logsWriter, fmt.Sprintf("Applied ECR lifecycle policy to %s: keep the newest 20 images, expire untagged images after 1 day\n", repositoryName))
+}
+
+// ecrRepositoryNameFromUri returns the repository name from a repository URI
+// (<registry>/<name>): the text after the last "/".
+func ecrRepositoryNameFromUri(uri string) string {
+	return uri[strings.LastIndex(uri, "/")+1:]
 }
 
 func tagDockerImageToRepositoryUri(parameters map[string]interface{}, ecrRepositoryUri string) (string, error) {
@@ -270,6 +344,11 @@ func (u *UploadDockerImageToEcr) Run(parameters map[string]interface{}, logsWrit
 	if err != nil {
 		return parameters, err
 	}
+
+	// Applied here rather than when the repository is created:
+	// createEcrRepositoryIfNeeded returns early for every deployment that has
+	// deployed before, and those repositories need the policy too.
+	ensureEcrLifecyclePolicy(context.TODO(), ecrClient, ecrRepositoryNameFromUri(ecrRepositoryUri), logsWriter)
 
 	dockerImageNameAndTag, err := getDockerImageNameAndTag(parameters)
 	if err != nil {
