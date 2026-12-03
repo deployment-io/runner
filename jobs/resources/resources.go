@@ -89,7 +89,17 @@ const (
 	buildMemoryFloorBytes = 2 * 1024 * 1024 * 1024 // 2 GB
 
 	// buildMemoryCeilingBytes bounds a single build container.
-	buildMemoryCeilingBytes = 8 * 1024 * 1024 * 1024 // 8 GB
+	//
+	// 5 GB, not the 8 GB it once was, so that a static-site deploy fits
+	// beside a Task on an m6a.xlarge (budget ~13.4 GB: 8 GB agent + 5 GB
+	// build). At 8 GB the half-budget rule reserved 6.7 GB there, so every
+	// deploy waited for the running Task to finish while 3+ GB of that
+	// reservation sat unused: a build reserves its cap for its whole run.
+	// 5 GB is still well above what real builds need (our dashboard, a
+	// large Vite app, caps Node at ~1.8 GB and was OOM-killed only at
+	// 2 GB) and above the ~3.1 GB every build gets on the default
+	// m6a.large. A heavier build can still raise BUILD_MEMORY_BYTES.
+	buildMemoryCeilingBytes = 5 * 1024 * 1024 * 1024 // 5 GB
 
 	// staticBuildBudgetDivisor balances a static-site build's size against
 	// how many run at once. Builds are the workload that legitimately fans
@@ -223,8 +233,11 @@ func hostCPUCores() int64 { return hostinfo.CPUCores() }
 //
 // Host memory minus the reserve. Everything the runner spawns has to fit
 // in here together.
-func memoryBudget() int64 {
-	host := hostMemoryBytes()
+func memoryBudget() int64 { return memoryBudgetFor(hostMemoryBytes()) }
+
+// memoryBudgetFor is memoryBudget for a host of hostBytes, so tests can
+// check the sizing of the instance types we ship from any machine.
+func memoryBudgetFor(host int64) int64 {
 	reserve := int64(float64(host) * hostMemoryReserveFraction)
 	if reserve < hostMemoryReserveBytes {
 		reserve = hostMemoryReserveBytes
@@ -243,7 +256,12 @@ func memoryBudget() int64 {
 // additionally to the whole budget — no single container may be sized
 // larger than the total the host can support.
 func clampMemory(want, floor, ceiling int64) int64 {
-	if budget := memoryBudget(); ceiling > budget {
+	return clampMemoryTo(memoryBudget(), want, floor, ceiling)
+}
+
+// clampMemoryTo is clampMemory against a given budget.
+func clampMemoryTo(budget, want, floor, ceiling int64) int64 {
+	if ceiling > budget {
 		ceiling = budget
 	}
 	if ceiling < floor {
@@ -370,7 +388,7 @@ func JobMemoryBytes(commandEnums []commands_enums.Type) int64 {
 //
 // 1 CPU core = 1e9 NanoCPUs in Docker's accounting.
 func LimitsForAgentContainer() (memoryBytes int64, nanoCPUs int64) {
-	memoryBytes = clampMemory(memoryBudget(), agentboxMemoryFloorBytes, agentboxMemoryCeilingBytes)
+	memoryBytes = agentMemoryFor(memoryBudget())
 	if override := envMemoryOverride(memoryBytesEnvVar); override > 0 {
 		memoryBytes = override
 	}
@@ -399,7 +417,7 @@ func LimitsForAgentContainer() (memoryBytes int64, nanoCPUs int64) {
 // build and Tasks knobs stay independent so ops can tune them separately
 // when concurrent build/agentbox jobs need different resource shapes.
 func LimitsForStaticSiteBuild() (memoryBytes int64, nanoCPUs int64) {
-	memoryBytes = clampMemory(memoryBudget()/staticBuildBudgetDivisor, buildMemoryFloorBytes, buildMemoryCeilingBytes)
+	memoryBytes = staticBuildMemoryFor(memoryBudget())
 	if override := envMemoryOverride(buildMemoryBytesEnvVar); override > 0 {
 		memoryBytes = override
 	}
@@ -409,4 +427,16 @@ func LimitsForStaticSiteBuild() (memoryBytes int64, nanoCPUs int64) {
 	}
 	nanoCPUs = cores * 1_000_000_000
 	return memoryBytes, nanoCPUs
+}
+
+// agentMemoryFor is the agent container's memory cap, before overrides,
+// on a host with the given budget.
+func agentMemoryFor(budget int64) int64 {
+	return clampMemoryTo(budget, budget, agentboxMemoryFloorBytes, agentboxMemoryCeilingBytes)
+}
+
+// staticBuildMemoryFor is the static-site build's memory cap, before
+// overrides, on a host with the given budget.
+func staticBuildMemoryFor(budget int64) int64 {
+	return clampMemoryTo(budget, budget/staticBuildBudgetDivisor, buildMemoryFloorBytes, buildMemoryCeilingBytes)
 }
