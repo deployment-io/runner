@@ -377,3 +377,36 @@ func TestResolveContainerLimits_NegativeEnvFallsBack(t *testing.T) {
 		t.Errorf("nanoCPUs with zero env = %d, want host cores %d", nano, hostCPUCores()*1_000_000_000)
 	}
 }
+
+// TestStaticBuildFitsBesideATask pins why the static build ceiling is
+// 5 GB: on an m6a.xlarge or larger, a deploy must be admitted while a Task
+// runs instead of waiting for it, and on the default m6a.large the
+// ceiling must not cut builds below the half-budget they already get.
+// Host sizes are what the runner measures on each instance type.
+func TestStaticBuildFitsBesideATask(t *testing.T) {
+	const mb = 1024 * 1024
+	for _, tc := range []struct {
+		name        string
+		hostBytes   int64
+		besideATask bool
+		halfBudget  bool // the build still gets half the budget
+	}{
+		{"m6a.large", 7854 * mb, false, true},
+		{"m6a.xlarge", 15646 * mb, true, false},
+		{"m6a.2xlarge", 31400 * mb, true, false},
+		{"m6a.4xlarge", 62900 * mb, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := memoryBudgetFor(tc.hostBytes)
+			agent := agentMemoryFor(budget)
+			static := staticBuildMemoryFor(budget)
+			if fits := agent+static <= budget; fits != tc.besideATask {
+				t.Errorf("agent %d MB + static build %d MB in a %d MB budget: fits = %v, want %v",
+					agent/mb, static/mb, budget/mb, fits, tc.besideATask)
+			}
+			if half := budget / staticBuildBudgetDivisor; tc.halfBudget && static != half {
+				t.Errorf("static build %d MB, want the half-budget %d MB", static/mb, half/mb)
+			}
+		})
+	}
+}
