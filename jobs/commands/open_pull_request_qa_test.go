@@ -30,6 +30,8 @@ func TestQAStatusLine(t *testing.T) {
 	const p, f, n = tasks.QACriterionPassed, tasks.QACriterionFailed, tasks.QACriterionNotChecked
 	fixed := completedQA(qaRoundOutput{Criteria: qaCriteria(p, p, f)})
 	fixed.FixedByQA = []string{"criterion 1"}
+	seeded := completedQA(qaRoundOutput{Criteria: qaCriteria(p, p, f)})
+	seeded.SeededByQA = []string{"criterion 2"}
 	for name, tc := range map[string]struct {
 		qa   *qaOutput
 		want string
@@ -40,6 +42,7 @@ func TestQAStatusLine(t *testing.T) {
 		"failed only":     {completedQA(qaRoundOutput{Criteria: qaCriteria(p, f)}), "**QA on a preview:** 1 of 2 acceptance criteria passed · 1 failed"},
 		"not checked":     {completedQA(qaRoundOutput{Criteria: qaCriteria(p, n)}), "**QA on a preview:** 1 of 2 acceptance criteria passed · 1 not checked"},
 		"fixed suffix":    {fixed, "**QA on a preview:** 2 of 3 acceptance criteria passed · 1 failed · 1 fixed before this PR"},
+		"seeded suffix":   {seeded, "**QA on a preview:** 2 of 3 acceptance criteria passed · 1 failed · 1 checked after adding preview data"},
 		"smoke, clean":    {completedQA(qaRoundOutput{NoCriteria: true}), "**QA on a preview:** no acceptance criteria — checked the preview loads"},
 		"smoke, 1 found":  {completedQA(qaRoundOutput{NoCriteria: true, Findings: []reviewFindingOutput{{What: "a"}}}), "**QA on a preview:** no acceptance criteria — checked the preview loads · 1 problem found"},
 		"smoke, 2 found":  {completedQA(qaRoundOutput{NoCriteria: true, Findings: []reviewFindingOutput{{What: "a"}, {What: "b"}}}), "**QA on a preview:** no acceptance criteria — checked the preview loads · 2 problems found"},

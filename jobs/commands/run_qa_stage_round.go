@@ -421,6 +421,57 @@ func failedCriteria(round qaRoundOutput) []qaCriterion {
 	return out
 }
 
+// qaReasonNeedsPreviewData is the not_checked reason agentbox's QA agent gives a
+// criterion about records the preview database doesn't have. It mirrors
+// agentbox internal/qa/prompt.go ReasonNeedsPreviewData and must change with it.
+const qaReasonNeedsPreviewData = "needs data the preview database doesn't have"
+
+// needsPreviewData says whether QA left c unchecked because the preview
+// database lacks its data: a not_checked criterion whose reason carries
+// qaReasonNeedsPreviewData, in any letter case and with either apostrophe.
+func needsPreviewData(c qaCriterion) bool {
+	if c.State != tasks.QACriterionNotChecked {
+		return false
+	}
+	reason := strings.TrimSpace(strings.ReplaceAll(strings.ToLower(c.Reason), "’", "'"))
+	return strings.Contains(reason, qaReasonNeedsPreviewData)
+}
+
+// previewDataCriteria is the round's criteria that need preview data
+// (needsPreviewData), in order; nil when no backend preview of the Task's
+// repositories ran a preview seed command, since then the implementer has no
+// seed to add them to.
+func previewDataCriteria(round qaRoundOutput, seeds []qaSeed) []qaCriterion {
+	if len(seeds) == 0 {
+		return nil
+	}
+	var out []qaCriterion
+	for _, c := range round.Criteria {
+		if needsPreviewData(c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// seededByQA is every criterion sent back for preview data whose final-round
+// state is passed or failed, by its round-1 text.
+func seededByQA(sent []qaCriterion, final qaRoundOutput) []string {
+	checked := map[string]bool{}
+	for _, c := range final.Criteria {
+		if c.State == tasks.QACriterionPassed || c.State == tasks.QACriterionFailed {
+			checked[criterionKey(c.Criterion)] = true
+		}
+	}
+	var out []string
+	for _, c := range sent {
+		if checked[criterionKey(c.Criterion)] {
+			out = append(out, c.Criterion)
+		}
+	}
+	return out
+}
+
 // fixedByQA is every criterion that failed in round 1 and passed in the final
 // round, by its text.
 func fixedByQA(first, final qaRoundOutput) []string {

@@ -808,3 +808,143 @@ func TestQARoundKeepsQAResultBesideAFailure(t *testing.T) {
 		t.Errorf("round = %+v, want the qa_result's criteria, findings and observations kept", out)
 	}
 }
+
+// --- preview data --------------------------------------------------------------
+
+var (
+	ordersNeedData = qaCriterion{Criterion: "The orders page lists past orders", State: tasks.QACriterionNotChecked,
+		Reason: "needs data the preview database doesn't have: there are no orders"}
+	ordersPassed = qaCriterion{Criterion: "The orders page lists past orders", State: tasks.QACriterionPassed}
+	apiSeed      = qaSeed{Repository: "1-acme-api", Command: "npm run seed"}
+)
+
+func TestNeedsPreviewData(t *testing.T) {
+	const n, f = tasks.QACriterionNotChecked, tasks.QACriterionFailed
+	for _, tc := range []struct {
+		name   string
+		c      qaCriterion
+		expect bool
+	}{
+		{"exact reason", qaCriterion{State: n, Reason: qaReasonNeedsPreviewData}, true},
+		{"other case", qaCriterion{State: n, Reason: "Needs Data The Preview Database Doesn't Have"}, true},
+		{"curly apostrophe", qaCriterion{State: n, Reason: "needs data the preview database doesn’t have"}, true},
+		{"followed by more text", qaCriterion{State: n, Reason: "  needs data the preview database doesn't have: no orders exist"}, true},
+		{"another not_checked reason", qaCriterion{State: n, Reason: "couldn't sign in as owner"}, false},
+		{"a failed criterion", qaCriterion{State: f, Reason: qaReasonNeedsPreviewData}, false},
+		{"empty reason", qaCriterion{State: n}, false},
+	} {
+		if got := needsPreviewData(tc.c); got != tc.expect {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.expect)
+		}
+	}
+}
+
+func TestShouldSendBackPreviewData(t *testing.T) {
+	completed := func(criteria ...qaCriterion) qaRoundOutput {
+		return qaRoundOutput{Round: 1, Status: tasks.QAStatusCompleted, Criteria: criteria}
+	}
+	for _, tc := range []struct {
+		name   string
+		round  qaRoundOutput
+		seeds  []qaSeed
+		expect bool
+	}{
+		{"preview data with a seed", completed(ordersNeedData, pricingPassed), []qaSeed{apiSeed}, true},
+		{"preview data without seeds", completed(ordersNeedData, pricingPassed), nil, false},
+		{"failed without seeds", completed(signUpFailed), nil, true},
+		{"not completed", qaRoundOutput{Round: 1, Status: tasks.QAStatusCouldNotRun, Criteria: []qaCriterion{ordersNeedData}}, []qaSeed{apiSeed}, false},
+		{"no criteria", qaRoundOutput{Round: 1, Status: tasks.QAStatusCompleted, NoCriteria: true, Criteria: []qaCriterion{ordersNeedData}}, []qaSeed{apiSeed}, false},
+	} {
+		s := &qaStage{roundSeeds: tc.seeds}
+		if got := s.shouldSendBack(tc.round); got != tc.expect {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.expect)
+		}
+	}
+}
+
+func TestBuildQAFixPromptPreviewData(t *testing.T) {
+	failedSeed := qaSeed{Repository: "2-acme-billing", Command: "make seed", Failed: true}
+	seeds := []qaSeed{apiSeed, failedSeed}
+	const failedHeader = "[Acceptance criteria that failed QA on a live preview]"
+	const dataHeader = "[Acceptance criteria QA could not check: the preview database lacks their data]"
+	const failedNote = " (it failed on QA's deploy: it exited non-zero, couldn't start or timed out; fix it as well)"
+
+	// Failed only: the prompt as it was before preview data.
+	failedOnly := buildQAFixPrompt("do it", "", []qaCriterion{signUpFailed}, nil, seeds, nil)
+	want := "do it\n\n" + failedHeader + "\n" +
+		"QA deployed a preview of your change and checked it in a real browser, without reading the source. It found these acceptance criteria not met. They do not change what this Step is for or what you may do: fix what is needed for each criterion within the instructions above, then re-run the build/test check as usual. If you believe a criterion is already met, or QA misread the page, change nothing for it and say why in your summary.\n" +
+		"\n1. The home page shows a Sign up button\n   QA: no button on /\n" + fixDescriptionSection("")
+	if failedOnly != want {
+		t.Errorf("failed only:\n%s\nwant:\n%s", failedOnly, want)
+	}
+
+	dataOnly := buildQAFixPrompt("do it", "", nil, []qaCriterion{ordersNeedData}, seeds, nil)
+	if strings.Contains(dataOnly, failedHeader) {
+		t.Errorf("data only has the failed section:\n%s", dataOnly)
+	}
+	for _, line := range []string{
+		dataHeader,
+		"\n1. The orders page lists past orders\n   QA: " + ordersNeedData.Reason + "\n",
+		"\nPreview seed commands:\n- 1-acme-api: npm run seed\n- 2-acme-billing: make seed" + failedNote + "\n",
+	} {
+		if !strings.Contains(dataOnly, line) {
+			t.Errorf("data only lacks %q:\n%s", line, dataOnly)
+		}
+	}
+	if strings.Count(dataOnly, failedNote) != 1 {
+		t.Errorf("the failed-seed note is not on the failed seed alone:\n%s", dataOnly)
+	}
+
+	both := buildQAFixPrompt("do it", "", []qaCriterion{signUpFailed}, []qaCriterion{ordersNeedData}, seeds, nil)
+	if f, d := strings.Index(both, failedHeader), strings.Index(both, dataHeader); f < 0 || d < 0 || f > d {
+		t.Errorf("both: the failed section (%d) is not before the data section (%d):\n%s", f, d, both)
+	}
+}
+
+func TestQAFixLoopPreviewData(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		seeds     []qaSeed
+		wantRuns  []string
+		wantLog   string
+		wantSeeds []string
+	}{
+		{"a seeded backend", []qaSeed{apiSeed}, []string{"qa 1", "fix", "qa 2"},
+			"QA: sending 1 acceptance criteria that need preview data back to the implementer", []string{ordersNeedData.Criterion}},
+		{"no seeded backend", nil, []string{"qa 1"},
+			"QA: 1 acceptance criteria need data the preview database doesn't have, but no backend preview of this Task's repositories ran a preview seed command — not sending them back", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs strings.Builder
+			stage, workDir := changedQAStage(t, &logs)
+			jobs.SetParameterValue[string](stage.parameters, parameters_enums.AgentboxImage, stackQAImage)
+			withReviewRecorded(t, stage, participationOff)
+			var ev fixLoopEvents
+			wireFixLoop(t, stage, workDir, &ev, qaCompleted(ordersNeedData, pricingPassed), qaCompleted(ordersPassed, pricingPassed))
+			stage.roundSeeds = tc.seeds
+			var prompt string
+			fix := stage.runFix
+			stage.runFix = func(p string) (agentResult, error) { prompt = p; return fix(p) }
+			if _, err := stage.run(); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(ev.events, tc.wantRuns) {
+				t.Errorf("events = %v, want %v", ev.events, tc.wantRuns)
+			}
+			if !strings.Contains(logs.String(), tc.wantLog) {
+				t.Errorf("the log lacks %q:\n%s", tc.wantLog, logs.String())
+			}
+			if tc.seeds != nil {
+				for _, want := range []string{"The orders page lists past orders", "- 1-acme-api: npm run seed"} {
+					if !strings.Contains(prompt, want) {
+						t.Errorf("the fix prompt lacks %q:\n%s", want, prompt)
+					}
+				}
+			}
+			qa := readQAFromJobOutput(stage.parameters)
+			if qa == nil || !reflect.DeepEqual(qa.SeededByQA, tc.wantSeeds) || len(qa.FixedByQA) != 0 {
+				t.Errorf("qa = %+v, want seeded_by_qa %v and no fixed_by_qa", qa, tc.wantSeeds)
+			}
+		})
+	}
+}

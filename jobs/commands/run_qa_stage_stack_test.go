@@ -802,3 +802,25 @@ func TestQAStackBackendPrecedence(t *testing.T) {
 		t.Errorf("log:\n%s", logs.String())
 	}
 }
+
+func TestQAStackRoundSeeds(t *testing.T) {
+	companion := &qaStackPreview{repository: "acme/payments", seed: agenttools.PreviewSeedSucceeded, seedCommand: "seed-payments"}
+	r := &qaStackRound{
+		backends: []*qaStackPreview{
+			{repository: "1-acme-api", seed: agenttools.PreviewSeedSucceeded, seedCommand: "npm run seed"},
+			{repository: "2-acme-billing", seed: agenttools.PreviewSeedNotRun},
+			{repository: "3-acme-orders", seed: agenttools.PreviewSeedFailed, seedCommand: "make seed"},
+			{repository: "4-acme-users", err: "deploy failed", seed: agenttools.PreviewSeedSucceeded, seedCommand: "seed"},
+			{repository: "5-acme-legacy", leftOut: true, seed: agenttools.PreviewSeedSucceeded, seedCommand: "seed"},
+			companion,
+		},
+		companions: []*qaStackPreview{companion},
+	}
+	want := []qaSeed{
+		{Repository: "1-acme-api", Command: "npm run seed"},
+		{Repository: "3-acme-orders", Command: "make seed", Failed: true},
+	}
+	if got := r.seeds(); !reflect.DeepEqual(got, want) {
+		t.Errorf("seeds = %+v, want %+v", got, want)
+	}
+}

@@ -229,6 +229,12 @@ type qaStage struct {
 	// roundBrowserSignIns are, in the stack path, the last round's site
 	// previews QA may check signed in (qaStackRound.browserSignIns).
 	roundBrowserSignIns []agenttools.BrowserSignInSite
+	// roundSeeds are, in the stack path, the last round's Task backends that
+	// ran a preview seed command (qaStackRound.seeds).
+	roundSeeds []qaSeed
+	// sentBackForData are round 1's criteria the fix run was sent for preview
+	// data (previewDataCriteria).
+	sentBackForData []qaCriterion
 
 	// stack is the stack path (minPreviewsQAAgentboxVersion): the runner deploys
 	// every site and backend preview itself and the QA run gets QA_PREVIEWS.
@@ -380,6 +386,7 @@ func (s *qaStage) run() (map[string]interface{}, error) {
 	if err != nil {
 		return s.parameters, err
 	}
+	s.logUnseededPreviewData(round1)
 	if !s.shouldSendBack(round1) {
 		return s.finish()
 	}
@@ -409,6 +416,7 @@ func (s *qaStage) run() (map[string]interface{}, error) {
 		return s.parameters, err
 	}
 	s.out.FixedByQA = fixedByQA(round1, final)
+	s.out.SeededByQA = seededByQA(s.sentBackForData, final)
 	return s.finish()
 }
 
@@ -452,14 +460,35 @@ func (s *qaStage) holdImage() (func(), string) {
 }
 
 // shouldSendBack is round 1's question: a completed check of real acceptance
-// criteria with at least one failed. A smoke check (no criteria) is never sent
+// criteria with at least one failed, or one that needs preview data a seeded
+// backend of the Task could add (previewDataCriteria). A smoke check (no criteria) is never sent
 // back — without a comparison against the current deployment, a page error
 // cannot be attributed to the change.
 func (s *qaStage) shouldSendBack(round qaRoundOutput) bool {
 	if round.Status != tasks.QAStatusCompleted || round.NoCriteria {
 		return false
 	}
-	return len(failedCriteria(round)) > 0
+	return len(failedCriteria(round)) > 0 || len(previewDataCriteria(round, s.roundSeeds)) > 0
+}
+
+// logUnseededPreviewData says, when round 1 has criteria that need preview data
+// but no backend preview of the Task's repositories ran a preview seed command,
+// that they are not sent back. Only the stack path records the seeds a round
+// ran (roundSeeds), so the QA_BACKENDS path, whose deploys may run one, says
+// nothing.
+func (s *qaStage) logUnseededPreviewData(round qaRoundOutput) {
+	if !s.stack || len(s.roundSeeds) > 0 {
+		return
+	}
+	n := 0
+	for _, c := range round.Criteria {
+		if needsPreviewData(c) {
+			n++
+		}
+	}
+	if n > 0 {
+		io.WriteString(s.logsWriter, fmt.Sprintf("QA: %d acceptance criteria need data the preview database doesn't have, but no backend preview of this Task's repositories ran a preview seed command — not sending them back\n", n))
+	}
 }
 
 func (s *qaStage) canAfford(d time.Duration) bool {

@@ -49,6 +49,9 @@ func qaStatusLine(qa *qaOutput) string {
 	if len(qa.FixedByQA) > 0 {
 		line += fmt.Sprintf(" · %d fixed before this PR", len(qa.FixedByQA))
 	}
+	if len(qa.SeededByQA) > 0 {
+		line += fmt.Sprintf(" · %d checked after adding preview data", len(qa.SeededByQA))
+	}
 	return line
 }
 

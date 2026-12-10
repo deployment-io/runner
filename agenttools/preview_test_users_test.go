@@ -198,6 +198,14 @@ func TestDeployWebServicePreviewReportsTestUsers(t *testing.T) {
 			} else if res["test_users"] != tt.want || strings.Count(stepLog.String(), line) != 1 {
 				t.Errorf("test_users = %v, log:\n%s\nwant %q", res["test_users"], stepLog.String(), tt.want)
 			}
+			plan, err := PlanWebServicePreview(deps, "1-acme/api")
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := DeployWebServicePreviewWith(context.Background(), deps, plan, nil)
+			if err != nil || d.SeedCommand != tt.command {
+				t.Errorf("deployed seed command = %q, %v; want %q", d.SeedCommand, err, tt.command)
+			}
 			if got.Seed != nil {
 				for _, u := range got.Seed.Users {
 					for _, secret := range []string{u.Email, u.Password} {

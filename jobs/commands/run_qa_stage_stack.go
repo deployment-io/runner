@@ -155,6 +155,10 @@ type qaStackPreview struct {
 	browserRoles      []task_previews.PreviewRoleV1
 	browserSignInPath string
 	browserUsers      []agenttools.PreviewTestUser
+	// seed and seedCommand are how a deployed backend's preview seed command
+	// ended and the command itself ("" when it has none).
+	seed        agenttools.PreviewSeedOutcome
+	seedCommand string
 	// probe is a deployed backend's pages probe, running from its deploy
 	// until waitProbes; servesPages is what it found.
 	probe       chan agenttools.PreviewPagesProbe
@@ -258,6 +262,7 @@ func (s *qaStage) deployStack(label string, readsBackendBrowserRoles, companions
 	}
 	s.roundWiring = r.wiringOutputs()
 	s.roundSignIns = r.signIns()
+	s.roundSeeds = r.seeds()
 	s.roundBrowserSignIns = r.browserSignIns()
 	for _, w := range s.roundWiring {
 		io.WriteString(s.logsWriter, fmt.Sprintf("%s: %s\n", label, qaWiringLine(w, s.roundWiring)))
@@ -460,6 +465,7 @@ func (r *qaStackRound) deployBackends() error {
 			continue
 		}
 		backend.url, backend.healthURL = d.URL, d.HealthURL
+		backend.seed, backend.seedCommand = d.Seed, d.SeedCommand
 		r.signInRoles(backend, d)
 		r.browserSignInRoles(backend, d)
 		r.webDeps.Record.AddURL(d.URL)
@@ -667,6 +673,28 @@ func (r *qaStackRound) signIns() []agenttools.APISignInPreview {
 		if backend.err == "" && len(backend.roles) > 0 {
 			out = append(out, agenttools.APISignInPreview{URL: backend.url, SignIn: *backend.signIn, Users: backend.users})
 		}
+	}
+	return out
+}
+
+// qaSeed is a deployed backend preview of the Task's own repositories whose
+// preview seed command ran: the fix run may add the records QA lacked to it.
+type qaSeed struct {
+	Repository, Command string
+	// Failed is a seed command that exited non-zero, couldn't start or timed out.
+	Failed bool
+}
+
+// seeds are the round's Task backends, in order, whose deploy succeeded and ran
+// a preview seed command. Companions are left out: they deploy unchanged from
+// another repository, which the implementer cannot edit.
+func (r *qaStackRound) seeds() []qaSeed {
+	var out []qaSeed
+	for _, backend := range r.taskBackends() {
+		if backend.leftOut || backend.err != "" || backend.seed == agenttools.PreviewSeedNotRun {
+			continue
+		}
+		out = append(out, qaSeed{Repository: backend.repository, Command: backend.seedCommand, Failed: backend.seed == agenttools.PreviewSeedFailed})
 	}
 	return out
 }
