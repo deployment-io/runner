@@ -99,6 +99,9 @@ func (s *qaStage) logFullQA() {
 	for _, c := range out.FixedByQA {
 		b.WriteString(fmt.Sprintf("[fixed by QA] %s\n", c))
 	}
+	for _, c := range out.SeededByQA {
+		b.WriteString(fmt.Sprintf("[checked after adding preview data] %s\n", c))
+	}
 	b.WriteString(qaFixLogLine(out))
 	b.WriteString("QA: advisory — does not hold this pull request\n")
 	io.WriteString(s.logsWriter, b.String())

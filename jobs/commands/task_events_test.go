@@ -414,6 +414,22 @@ func TestTheQALoopSendsItsEvents(t *testing.T) {
 	}
 }
 
+func TestQAFixStartedEventLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		failed, data int
+		want         string
+	}{
+		{"failed only", 2, 0, "Fixing QA round 1's failed acceptance criteria"},
+		{"data only", 0, 1, "Adding preview data for QA round 1's unchecked acceptance criteria"},
+		{"both", 1, 1, "Fixing QA round 1's failed acceptance criteria and adding missing preview data"},
+	} {
+		if got := qaFixStartedEvent(1, tc.failed, tc.data).Now; got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // A round 1 sent back for a fix that changes nothing is the reported round:
 // its tally says Final.
 func TestAQARoundWhoseFixIsNotKeptIsFinal(t *testing.T) {

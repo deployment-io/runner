@@ -194,6 +194,9 @@ type WebServicePreviewDeployed struct {
 	PreviewID string
 	// Seed is how the preview seed command ended.
 	Seed PreviewSeedOutcome
+	// SeedCommand is the preview seed command the deploy ran; empty when the
+	// service has none.
+	SeedCommand string
 	// Roles are the service's roles in their saved order, and SignIn its
 	// sign-in request (nil: none): with a seed that succeeded, QA can sign in
 	// as each role's test user.
@@ -618,6 +621,10 @@ func runWebServicePreview(ctx context.Context, deps DeployWebServicePreviewDeps,
 
 	previewURL := "https://" + domain
 	deps.Record.AddURL(previewURL)
+	seedCommand := ""
+	if seed != nil {
+		seedCommand = seed.Command
+	}
 	return WebServicePreviewDeployed{
 		URL:          previewURL,
 		HealthURL:    previewURL + healthCheckPath(p.service.HealthCheckPath),
@@ -628,6 +635,7 @@ func runWebServicePreview(ctx context.Context, deps DeployWebServicePreviewDeps,
 		LogTail:      tailString(tail.Bytes(), logTailMaxBytes),
 		PreviewID:    previewID,
 		Seed:         out.Seed,
+		SeedCommand:  seedCommand,
 		Roles:        p.service.PreviewRoles,
 		SignIn:       p.service.PreviewSignIn,
 

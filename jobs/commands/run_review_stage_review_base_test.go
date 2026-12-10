@@ -127,7 +127,7 @@ func TestTheQAFixStageUsesTheReviewBases(t *testing.T) {
 		{Index: 0, Name: "acme/api", Dir: "0-acme/api", CommitSHA: "aaa", ReviewBaseSHA: "a00"},
 		{Index: 1, Name: "acme/web", Dir: "1-acme/web", CommitSHA: "bbb"},
 	}, nil)
-	rs := stage.newFixStage(nil, nil)
+	rs := stage.newFixStage(nil, nil, nil, nil)
 	want := readReviewBasesFromJobOutput(stage.parameters)
 	if !reflect.DeepEqual(rs.baseCommits, want.commits) || !reflect.DeepEqual(rs.runBaseCommits, want.runCommits) || rs.reviewBaseError != "" {
 		t.Errorf("fix stage bases = %v / %v / %q, want %+v", rs.baseCommits, rs.runBaseCommits, rs.reviewBaseError, want)

@@ -19,15 +19,18 @@ import (
 // (buildQAFixPrompt). After a kept fix, the same reviewStage runs ONE review
 // round on the fix's diff, appended to the Job output's review.
 
-// fixRound sends round 1's failed criteria back to the implementer. It reports
+// fixRound sends round 1's failed criteria, and those that need preview data a
+// seeded backend could add, back to the implementer. It reports
 // whether the fix's work was kept; an error is a user stop or a restore that
 // did not work.
 func (s *qaStage) fixRound(round1 qaRoundOutput) (bool, error) {
 	reportTaskStepStage(s.parameters, s.ctx, tasks.StageImplement, s.logsWriter)
 	failed := failedCriteria(round1)
-	io.WriteString(s.logsWriter, fmt.Sprintf("QA: sending %d failed acceptance criteria back to the implementer\n", len(failed)))
-	emitTaskEvent(s.parameters, s.ctx, s.logsWriter, qaFixStartedEvent(round1.Round))
-	rs := s.newFixStage(failed, round1.Findings)
+	data := previewDataCriteria(round1, s.roundSeeds)
+	s.sentBackForData = data
+	io.WriteString(s.logsWriter, qaFixSendingLine(len(failed), len(data)))
+	emitTaskEvent(s.parameters, s.ctx, s.logsWriter, qaFixStartedEvent(round1.Round, len(failed), len(data)))
+	rs := s.newFixStage(failed, data, s.roundSeeds, round1.Findings)
 	s.fixStage = rs
 	ran, err := rs.attemptFix(1, nil)
 	emitTaskEvent(s.parameters, s.ctx, s.logsWriter, fixRoundFinishedEvent(tasks.TaskEventStageQA, round1.Round, round1.Findings, rs.lastFixRun))
@@ -46,7 +49,7 @@ func (s *qaStage) fixRound(round1 qaRoundOutput) (bool, error) {
 
 // newFixStage builds the reviewStage the fix run and the review round after it
 // run in, from the Job's own parameters — the Review stage's inputs, read again.
-func (s *qaStage) newFixStage(failed []qaCriterion, findings []reviewFindingOutput) *reviewStage {
+func (s *qaStage) newFixStage(failed, data []qaCriterion, seeds []qaSeed, findings []reviewFindingOutput) *reviewStage {
 	rs := &reviewStage{
 		ctx:             s.ctx,
 		parameters:      s.parameters,
@@ -65,7 +68,7 @@ func (s *qaStage) newFixStage(failed []qaCriterion, findings []reviewFindingOutp
 		fixTreesTmpRoot: s.fixTreesTmpRoot,
 		fixTreesGit:     s.fixTreesGit,
 		fixPrompt: func(stepPrompt, description string) string {
-			return buildQAFixPrompt(stepPrompt, description, failed, findings)
+			return buildQAFixPrompt(stepPrompt, description, failed, data, seeds, findings)
 		},
 	}
 	rs.setReviewBases(readReviewBasesFromJobOutput(s.parameters))
@@ -86,6 +89,18 @@ func (s *qaStage) newFixStage(failed []qaCriterion, findings []reviewFindingOutp
 		s.reviewer(rs)
 	}
 	return rs
+}
+
+// qaFixSendingLine is fixRound's log line for failed criteria and data
+// criteria that need preview data.
+func qaFixSendingLine(failed, data int) string {
+	switch {
+	case failed == 0:
+		return fmt.Sprintf("QA: sending %d acceptance criteria that need preview data back to the implementer\n", data)
+	case data == 0:
+		return fmt.Sprintf("QA: sending %d failed acceptance criteria back to the implementer\n", failed)
+	}
+	return fmt.Sprintf("QA: sending %d failed acceptance criteria and %d that need preview data back to the implementer\n", failed, data)
 }
 
 // adoptCacheVolume says whether the Step's dependency cache is still in place
@@ -195,22 +210,33 @@ func (s *reviewStage) resumeFromJobOutput() int {
 }
 
 // buildQAFixPrompt is the QA fix run's prompt: the Step's prompt, the failed
-// criteria with QA's reasons, what QA saw, and the description so far.
+// criteria with QA's reasons, the criteria that need preview data with the
+// seed commands to add it to, what QA saw, and the description so far.
 //
 // As with buildMustFixPrompt, the failures DO NOT WIDEN THE STEP: they come
 // from an agent that checked a running preview without reading the source, so
 // they are framed as criteria to meet within the instructions above, and the
 // implementer may decline one it believes is met or misread — changing nothing
 // for it and saying why.
-func buildQAFixPrompt(stepPrompt, description string, failed []qaCriterion, findings []reviewFindingOutput) string {
+func buildQAFixPrompt(stepPrompt, description string, failed, data []qaCriterion, seeds []qaSeed, findings []reviewFindingOutput) string {
 	var b strings.Builder
 	b.WriteString(stepPrompt)
-	b.WriteString("\n\n[Acceptance criteria that failed QA on a live preview]\n")
-	b.WriteString("QA deployed a preview of your change and checked it in a real browser, without reading the source. It found these acceptance criteria not met. They do not change what this Step is for or what you may do: fix what is needed for each criterion within the instructions above, then re-run the build/test check as usual. If you believe a criterion is already met, or QA misread the page, change nothing for it and say why in your summary.\n")
-	for i, c := range failed {
-		b.WriteString(fmt.Sprintf("\n%d. %s\n", i+1, strings.TrimSpace(c.Criterion)))
-		if reason := strings.TrimSpace(c.Reason); reason != "" {
-			b.WriteString("   QA: " + reason + "\n")
+	if len(failed) > 0 {
+		b.WriteString("\n\n[Acceptance criteria that failed QA on a live preview]\n")
+		b.WriteString("QA deployed a preview of your change and checked it in a real browser, without reading the source. It found these acceptance criteria not met. They do not change what this Step is for or what you may do: fix what is needed for each criterion within the instructions above, then re-run the build/test check as usual. If you believe a criterion is already met, or QA misread the page, change nothing for it and say why in your summary.\n")
+		writeQACriteria(&b, failed)
+	}
+	if len(data) > 0 {
+		b.WriteString("\n\n[Acceptance criteria QA could not check: the preview database lacks their data]\n")
+		b.WriteString("QA could not check these criteria because the backend preview's database has no records for them. The preview database starts with only what the migrations create; then every preview deploy runs the preview seed command listed below. Add the records these criteria need to what that command seeds, so the next QA round can check them. Adding seed data for these criteria is part of this Step. The seed runs on every deploy against a database that keeps its data between deploys: create each record only when it is missing, and never delete or reset existing data. Use made-up test data only, with no real people's names or emails and no keys or secrets. Do not change product code, migrations or tests for these criteria. If the records cannot be added through the seed, change nothing for them and say why in your summary.\n")
+		writeQACriteria(&b, data)
+		b.WriteString("\nPreview seed commands:\n")
+		for _, seed := range seeds {
+			line := fmt.Sprintf("- %s: %s", seed.Repository, strings.TrimSpace(seed.Command))
+			if seed.Failed {
+				line += " (it failed on QA's deploy: it exited non-zero, couldn't start or timed out; fix it as well)"
+			}
+			b.WriteString(line + "\n")
 		}
 	}
 	if len(findings) > 0 {
@@ -225,4 +251,14 @@ func buildQAFixPrompt(stepPrompt, description string, failed []qaCriterion, find
 	}
 	b.WriteString(fixDescriptionSection(description))
 	return b.String()
+}
+
+// writeQACriteria writes criteria numbered from 1, each with QA's reason.
+func writeQACriteria(b *strings.Builder, criteria []qaCriterion) {
+	for i, c := range criteria {
+		b.WriteString(fmt.Sprintf("\n%d. %s\n", i+1, strings.TrimSpace(c.Criterion)))
+		if reason := strings.TrimSpace(c.Reason); reason != "" {
+			b.WriteString("   QA: " + reason + "\n")
+		}
+	}
 }

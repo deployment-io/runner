@@ -231,8 +231,17 @@ func reviewFixStartedEvent(round int) tasks.TaskEventV1 {
 	return stageStartedEvent(tasks.TaskEventStageImplement, round, fmt.Sprintf("Fixing round %d's must-fix findings", round))
 }
 
-func qaFixStartedEvent(round int) tasks.TaskEventV1 {
-	return stageStartedEvent(tasks.TaskEventStageImplement, round, fmt.Sprintf("Fixing QA round %d's failed acceptance criteria", round))
+// qaFixStartedEvent is the QA fix run's start, labelled by what it was sent:
+// failed criteria, criteria that need preview data, or both.
+func qaFixStartedEvent(round, failed, data int) tasks.TaskEventV1 {
+	label := fmt.Sprintf("Fixing QA round %d's failed acceptance criteria", round)
+	switch {
+	case failed == 0 && data > 0:
+		label = fmt.Sprintf("Adding preview data for QA round %d's unchecked acceptance criteria", round)
+	case failed > 0 && data > 0:
+		label = fmt.Sprintf("Fixing QA round %d's failed acceptance criteria and adding missing preview data", round)
+	}
+	return stageStartedEvent(tasks.TaskEventStageImplement, round, label)
 }
 
 // fixRoundFinishedEvent is a fix round's end, in the stage that sent it (review

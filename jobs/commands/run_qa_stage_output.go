@@ -51,6 +51,10 @@ type qaOutput struct {
 	// FixedByQA is the criteria that failed in round 1 and passed in the final
 	// round, after a fix run.
 	FixedByQA []string `json:"fixed_by_qa,omitempty"`
+	// SeededByQA is the criteria sent back in round 1 because the preview
+	// database lacked their data, whose final-round state is passed or failed:
+	// checked once the fix run added seed data.
+	SeededByQA []string `json:"seeded_by_qa,omitempty"`
 	// FixError is why the fix run did not finish (the tree was put back), or
 	// empty; FixNotAttempted is true when its undo copy could not be taken.
 	FixError        string `json:"fix_error,omitempty"`
