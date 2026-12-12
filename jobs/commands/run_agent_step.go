@@ -2481,7 +2481,8 @@ func buildWebServicePreviewDeps(ctx commandUtils.TaskJobContext, parameters map[
 		Settings: func(cloneURL string) (task_previews.WebServicePreviewSettingsReplyV1, error) {
 			return runnerclient.Get().WebServicePreviewSettings(orgID, taskID, cloneURL, agenttools.PreviewBuildSettingsTimeout)
 		},
-		Deploy: deployer.deploy,
+		Deploy:        deployer.deploy,
+		SaveTestUsers: newPreviewTestUsersSaver(ctx, parameters, logsWriter).save,
 		BuildCloudFront: func() (agenttools.WebPreviewCloudFront, error) {
 			// CloudFront is the static-site policy's; the deploy's commands
 			// grant themselves the rest.

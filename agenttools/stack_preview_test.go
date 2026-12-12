@@ -80,6 +80,9 @@ func TestStaticSitePreviewReservedOnceAndReusedAcrossRounds(t *testing.T) {
 	configuration := task_previews.StaticSiteBuildSettingsReplyV1{ConfigurationSet: true, Variables: map[string]string{"VITE_API_URL": "https://staging.example", "OTHER": "kept"}}
 	deps := stackSiteDeps(t, store, configuration, &builds)
 	deps.Distributions = NewWebPreviewDistributions()
+	// Each reservation and deploy tells OnPreviewID the site's preview id.
+	var observed []string
+	deps.OnPreviewID = func(repository, previewID string) { observed = append(observed, repository+"="+previewID) }
 	for round := 1; round <= 2; round++ {
 		deps.Record = NewPreviewRecord(nil, io.Discard)
 		plan, err := PlanStaticSitePreview(deps, "0-acme/web")
@@ -104,6 +107,9 @@ func TestStaticSitePreviewReservedOnceAndReusedAcrossRounds(t *testing.T) {
 	}
 	if len(cloud.reserves) != 1 || len(store.saved) != 1 {
 		t.Errorf("reserved %d, saved %d; want one each", len(cloud.reserves), len(store.saved))
+	}
+	if want := strings.Repeat("0-acme/web=64f0c0ffee0123456789abcd,", 4); strings.Join(observed, ",")+"," != want {
+		t.Errorf("observed preview ids = %v", observed)
 	}
 	if len(cloud.deploys) != 2 || cloud.deploys[0].ExistingDistID != "E1" || cloud.deploys[1].ExistingDistID != "E1" {
 		t.Errorf("deploys = %+v, want both into E1", cloud.deploys)

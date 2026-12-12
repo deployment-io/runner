@@ -62,6 +62,7 @@ var reservePreviewDist = ReservePreviewDistribution
 // site's later deploy uploads into it. A distribution reserved here counts as
 // created in this run for its probe (PreviewRecord.SetDeployProbe).
 func ReserveStaticSitePreview(ctx context.Context, deps DeployStaticSitePreviewDeps, p StaticSitePreviewPlan) (string, error) {
+	deps = withPreviewIDObserved(deps, p.plan.repository)
 	previewID, existing, err := ensurePreview(ctx, deps.Store, p.plan.serviceName)
 	if err != nil {
 		return "", fmt.Errorf("ensure preview record: %w", err)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -174,12 +175,17 @@ type fakeWebStore struct {
 	existing PreviewState
 	ensured  []string
 	saved    []PreviewState
+	// err fails EnsurePreview: the deploy gets no preview id.
+	err error
 }
 
 func (s *fakeWebStore) EnsurePreview(serviceName string) (string, PreviewState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensured = append(s.ensured, serviceName)
+	if s.err != nil {
+		return "", PreviewState{}, s.err
+	}
 	return "64f0c0ffee0123456789abcd", s.existing, nil
 }
 
@@ -504,4 +510,106 @@ func serviceDirRel(buildDir, serviceDir string) string {
 		return err.Error()
 	}
 	return rel
+}
+
+// Each backend preview deploy that got a preview id hands SaveTestUsers that
+// preview's test users exactly once: all of them, with their passwords, when
+// the seed succeeded and the deploy didn't fail, none otherwise. The tool's
+// result and error are the same as without SaveTestUsers and never show a
+// password.
+func TestDeployWebServicePreviewSavesTestUsers(t *testing.T) {
+	const previewID = "64f0c0ffee0123456789abcd"
+	deployErr := WebPreviewDeployFailed(errors.New("ECS service failed"))
+	tests := []struct {
+		name        string
+		seedCommand string
+		seed        PreviewSeedOutcome
+		deployErr   error
+		cfErr       error
+		ensureErr   error
+		wantCall    bool
+		wantUsers   bool
+	}{
+		{name: "seed succeeded", seedCommand: "npm run seed", seed: PreviewSeedSucceeded, wantCall: true, wantUsers: true},
+		{name: "seed not run", seed: PreviewSeedNotRun, wantCall: true},
+		{name: "seed failed", seedCommand: "npm run seed", seed: PreviewSeedFailed, wantCall: true},
+		{name: "deploy error after the id", seedCommand: "npm run seed", seed: PreviewSeedSucceeded, deployErr: deployErr, wantCall: true},
+		{name: "distribution error after the seed", seedCommand: "npm run seed", seed: PreviewSeedSucceeded, cfErr: errors.New("AccessDenied"), wantCall: true},
+		{name: "no preview id", seedCommand: "npm run seed", seed: PreviewSeedSucceeded, ensureErr: errors.New("deployment-server unavailable")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			run := func(save bool) (string, error, [][]PreviewTestUser, []string, *PreviewTestUsers) {
+				deps := webDeps(t, &fakeWebStore{err: tt.ensureErr}, &fakeWebCloudFront{err: tt.cfErr}, func(context.Context, WebServicePreviewDeployInput) (WebServicePreviewDeployOutput, error) {
+					if tt.deployErr != nil {
+						return WebServicePreviewDeployOutput{}, tt.deployErr
+					}
+					return WebServicePreviewDeployOutput{LoadBalancerDNS: "alb-x.elb.amazonaws.com", Seed: tt.seed}, nil
+				})
+				service := webService("api", "us-east-1", "services/api")
+				service.PreviewSeedCommand, service.PreviewRoles = tt.seedCommand, testPreviewRoles
+				deps.Settings = func(string) (task_previews.WebServicePreviewSettingsReplyV1, error) { return readyReply(service), nil }
+				deps.TestUsers = NewPreviewTestUsers()
+				var calls [][]PreviewTestUser
+				var ids []string
+				if save {
+					deps.SaveTestUsers = func(id string, users []PreviewTestUser) {
+						ids = append(ids, id)
+						calls = append(calls, users)
+					}
+				}
+				builds := newPreviewBuildsPending("deploying", webPreviewDeployingMessage)
+				defer builds.stop()
+				out, err := handleDeployWebServicePreview(context.Background(), deps, builds, json.RawMessage(`{"repository":"1-acme/api"}`))
+				return out, err, calls, ids, deps.TestUsers
+			}
+			out, err, calls, ids, holder := run(true)
+			if !tt.wantCall {
+				if len(calls) != 0 {
+					t.Fatalf("SaveTestUsers called %d times", len(calls))
+				}
+			} else {
+				if len(calls) != 1 || ids[0] != previewID {
+					t.Fatalf("SaveTestUsers calls = %d for %v, want one for %s", len(calls), ids, previewID)
+				}
+				if calls[0] == nil {
+					t.Error("users = nil, want a list")
+				}
+				want := []PreviewTestUser{}
+				if tt.wantUsers {
+					want = holder.Users(previewID)
+					if len(want) != len(testPreviewRoles) {
+						t.Fatalf("the holder has %d users", len(want))
+					}
+				}
+				if !reflect.DeepEqual(calls[0], want) {
+					t.Errorf("users = %v, want %v", calls[0], want)
+				}
+			}
+			for _, pw := range holder.Passwords() {
+				if strings.Contains(out, pw) || (err != nil && strings.Contains(err.Error(), pw)) {
+					t.Errorf("the tool's result or error shows a password: %q, %v", out, err)
+				}
+			}
+			plainOut, plainErr, _, _, _ := run(false)
+			if stripLogTail(out) != stripLogTail(plainOut) {
+				t.Errorf("result with SaveTestUsers = %q\nwithout = %q", out, plainOut)
+			}
+			if (err == nil) != (plainErr == nil) || (err != nil && err.Error() != plainErr.Error()) {
+				t.Errorf("error with SaveTestUsers = %v, without = %v", err, plainErr)
+			}
+		})
+	}
+}
+
+// stripLogTail is a tool result without its log tail, which names the build
+// copy's random directory.
+func stripLogTail(out string) string {
+	var res deployWebServicePreviewResult
+	if json.Unmarshal([]byte(out), &res) != nil {
+		return out
+	}
+	res.LogTail = ""
+	b, _ := json.Marshal(res)
+	return string(b)
 }

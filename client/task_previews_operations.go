@@ -199,3 +199,35 @@ func (r *RunnerClient) CompanionBackends(organizationID, taskID string, reposito
 	}
 	return reply, nil
 }
+
+// SaveTestUsers sends deployment-server the test users of one backend preview
+// (args.Users, replacing those it stores for args.PreviewID; none clears them).
+// The caller has validated args. args carries the users' passwords and the
+// runner's token: never log it or the error's text alongside it.
+//
+// Like StaticSiteBuildSettings, the call runs over its own connection whose
+// deadline is timeout from now, so a stalled request fails instead of holding
+// the deploy.
+func (r *RunnerClient) SaveTestUsers(organizationID string, args task_previews.SaveTestUsersArgsV1, timeout time.Duration) (task_previews.SaveTestUsersReplyV1, error) {
+	if !r.isConnected || r.dial == nil {
+		return task_previews.SaveTestUsersReplyV1{}, ErrConnection
+	}
+	deadline := time.Now().Add(timeout)
+	conn, err := r.dial(timeout)
+	if err != nil {
+		return task_previews.SaveTestUsersReplyV1{}, err
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		conn.Close()
+		return task_previews.SaveTestUsersReplyV1{}, err
+	}
+	c := rpc.NewClient(conn)
+	defer c.Close()
+	args.OrganizationID = r.GetComputedOrganizationID(organizationID)
+	args.Token = r.token
+	var reply task_previews.SaveTestUsersReplyV1
+	if err := c.Call("TaskPreviews.SaveTestUsersV1", args, &reply); err != nil {
+		return task_previews.SaveTestUsersReplyV1{}, err
+	}
+	return reply, nil
+}
