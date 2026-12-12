@@ -102,6 +102,35 @@ type DeployStaticSitePreviewDeps struct {
 	// container. Not used by deploy_static_site_preview itself; carried here so the
 	// preview tools of a run are wired from one place.
 	VerifyBrowser RunVerifyBrowser
+
+	// OnPreviewID, when set, is told the preview id a runner-built preview of a
+	// repository (its "<idx>-<name>") got from Store, before it builds or reserves
+	// anything: the QA stage puts it on the preview's events. Nil: not told.
+	OnPreviewID func(repository, previewID string)
+}
+
+// withPreviewIDObserved is deps with its Store telling deps.OnPreviewID, for
+// repository, each preview id it returns.
+func withPreviewIDObserved(deps DeployStaticSitePreviewDeps, repository string) DeployStaticSitePreviewDeps {
+	if deps.OnPreviewID == nil || deps.Store == nil {
+		return deps
+	}
+	deps.Store = previewIDObserver{PreviewStore: deps.Store, observe: func(previewID string) { deps.OnPreviewID(repository, previewID) }}
+	return deps
+}
+
+// previewIDObserver is a PreviewStore telling observe each preview id it returns.
+type previewIDObserver struct {
+	PreviewStore
+	observe func(previewID string)
+}
+
+func (s previewIDObserver) EnsurePreview(serviceName string) (string, PreviewState, error) {
+	id, existing, err := s.PreviewStore.EnsurePreview(serviceName)
+	if err == nil && id != "" {
+		s.observe(id)
+	}
+	return id, existing, err
 }
 
 // MergeResultProvider checks the merge result of a Task repository out for a

@@ -3,9 +3,11 @@ package commands
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,6 +24,7 @@ import (
 	"github.com/deployment-io/deployment-runner-kit/enums/parameters_enums"
 	"github.com/deployment-io/deployment-runner-kit/jobs"
 	"github.com/deployment-io/deployment-runner-kit/task_previews"
+	"github.com/deployment-io/deployment-runner-kit/tasks"
 	agentmcp "github.com/deployment-io/deployment-runner/agent_mcp"
 	"github.com/deployment-io/deployment-runner/agenttools"
 	commandUtils "github.com/deployment-io/deployment-runner/jobs/commands/utils"
@@ -788,5 +791,201 @@ func TestWebServicePreviewToolRegistration(t *testing.T) {
 		if strings.Contains(string(src), name) {
 			t.Errorf("run_production_qa.go uses %s", name)
 		}
+	}
+}
+
+// --- saving the preview's test users ------------------------------------------------
+
+// seededBackends deploys, through agenttools' own plan and deploy, the backend
+// previews of repositories whose Dockerfile is at their root, each with the
+// roles admin and viewer and a seed command. A repository's preview id is
+// ids[its name] (none: EnsurePreview fails), its seed ends as seeds[name] and
+// deployErr[name] fails its deploy.
+type seededBackends struct {
+	ids       map[string]string
+	seeds     map[string]agenttools.PreviewSeedOutcome
+	deployErr map[string]error
+}
+
+// byKey is m's value of the repository the preview service key is of.
+func byKey[V any](m map[string]V, key string) (V, bool) {
+	for name, v := range m {
+		if strings.HasPrefix(key, name+"-") {
+			return v, true
+		}
+	}
+	var zero V
+	return zero, false
+}
+
+type seededBackendsStore struct{ b seededBackends }
+
+func (s seededBackendsStore) EnsurePreview(serviceName string) (string, agenttools.PreviewState, error) {
+	if id, ok := byKey(s.b.ids, serviceName); ok {
+		return id, agenttools.PreviewState{}, nil
+	}
+	return "", agenttools.PreviewState{}, errors.New("deployment-server unavailable")
+}
+
+func (seededBackendsStore) SavePreview(string, agenttools.PreviewState) {}
+
+// deps are the backends' deploy deps over workDir, holding names' repositories
+// in that order, and the Task's entries.
+func (b seededBackends) deps(t *testing.T, workDir string, names []string, logs io.Writer) (*agenttools.DeployWebServicePreviewDeps, []tasks.RepositoryEntry) {
+	t.Helper()
+	var entries []tasks.RepositoryEntry
+	for i, name := range names {
+		writeFile(t, filepath.Join(workDir, fmt.Sprintf("%d-%s", i, name), "Dockerfile"), "FROM scratch\n")
+		entries = append(entries, tasks.RepositoryEntry{Name: name, CloneURL: "https://github.com/acme/" + name + ".git"})
+	}
+	service := task_previews.WebServicePreviewSettingsV1{DeploymentName: "api", EnvironmentName: "production", Region: "us-east-1",
+		Port: 8080, HealthCheckPath: "/healthz", Cpu: "256", Memory: "512", PreviewSeedCommand: "npm run seed",
+		PreviewRoles: []task_previews.PreviewRoleV1{{Name: "viewer"}, {Name: "admin"}}}
+	return &agenttools.DeployWebServicePreviewDeps{
+		Region: "us-east-1", WorkDirHost: workDir, LogsWriter: logs,
+		Store:        seededBackendsStore{b},
+		Record:       agenttools.NewPreviewRecord(nil, io.Discard),
+		Repositories: entries,
+		Settings: func(string) (task_previews.WebServicePreviewSettingsReplyV1, error) {
+			return task_previews.WebServicePreviewSettingsReplyV1{Services: []task_previews.WebServicePreviewSettingsV1{service}, NetworkReady: true}, nil
+		},
+		Deploy: func(_ context.Context, in agenttools.WebServicePreviewDeployInput) (agenttools.WebServicePreviewDeployOutput, error) {
+			if err, _ := byKey(b.deployErr, in.ServiceKey); err != nil {
+				return agenttools.WebServicePreviewDeployOutput{}, err
+			}
+			seed, _ := byKey(b.seeds, in.ServiceKey)
+			return agenttools.WebServicePreviewDeployOutput{LoadBalancerDNS: "alb.elb.amazonaws.com", Seed: seed}, nil
+		},
+		BuildCloudFront: func() (agenttools.WebPreviewCloudFront, error) { return &fakeQACloudFront{}, nil },
+	}, entries
+}
+
+// recordedSends are the SaveTestUsersV1 calls a test's send got.
+type recordedSends struct {
+	mu    sync.Mutex
+	calls []task_previews.SaveTestUsersArgsV1
+	orgs  []string
+	err   error
+}
+
+func (r *recordedSends) send(organizationID string, args task_previews.SaveTestUsersArgsV1, timeout time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if timeout <= 0 {
+		return errors.New("no deadline")
+	}
+	r.calls = append(r.calls, args)
+	r.orgs = append(r.orgs, organizationID)
+	return r.err
+}
+
+// A failed save — invalid users, a server without the method, a timeout or any
+// other error — is one Job log line naming only the preview and its roles,
+// with a fixed reason; the deploy's result is the same as with a save that
+// succeeded.
+func TestPreviewTestUsersSaveFailures(t *testing.T) {
+	const previewID = "6611aaaa0000000000000001"
+	timeout := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	tests := []struct {
+		name     string
+		sendErr  error
+		users    func([]agenttools.PreviewTestUser) []agenttools.PreviewTestUser
+		wantSend bool
+		wantLine string
+	}{
+		{name: "saved", wantSend: true},
+		{name: "invalid", users: func(u []agenttools.PreviewTestUser) []agenttools.PreviewTestUser {
+			return append(u, u[0])
+		}, wantLine: "Preview test users of preview " + previewID + " (roles: admin, viewer, admin) weren't saved: invalid test users\n"},
+		{name: "method missing", sendErr: errors.New("rpc: can't find method TaskPreviews.SaveTestUsersV1"), wantSend: true,
+			wantLine: "Preview test users of preview " + previewID + " (roles: admin, viewer) weren't saved: deployment-server doesn't support saving test users yet\n"},
+		{name: "timeout", sendErr: timeout, wantSend: true,
+			wantLine: "Preview test users of preview " + previewID + " (roles: admin, viewer) weren't saved: save failed\n"},
+		{name: "other error", sendErr: errors.New("token rejected for task-1"), wantSend: true,
+			wantLine: "Preview test users of preview " + previewID + " (roles: admin, viewer) weren't saved: save failed\n"},
+	}
+	var reference agenttools.WebServicePreviewDeployed
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := seededBackends{ids: map[string]string{"api": previewID}, seeds: map[string]agenttools.PreviewSeedOutcome{"api": agenttools.PreviewSeedSucceeded}}
+			var stepLog lockedBuffer
+			deps, _ := b.deps(t, t.TempDir(), []string{"web", "api"}, io.Discard)
+			deps.TestUsers = agenttools.NewPreviewTestUsers()
+			parameters := webPreviewJobParameters(t)
+			jobs.SetParameterValue(parameters, parameters_enums.JobID, "job-1")
+			saver := newPreviewTestUsersSaver(commandUtils.TaskJobContext{OrganizationID: "org-1", TaskID: "task-1"}, parameters, &stepLog)
+			rec := &recordedSends{err: tt.sendErr}
+			saver.send = rec.send
+			deps.SaveTestUsers = func(id string, users []agenttools.PreviewTestUser) {
+				if tt.users != nil {
+					users = tt.users(users)
+				}
+				saver.save(id, users)
+			}
+			plan, err := agenttools.PlanWebServicePreview(*deps, "1-api")
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := agenttools.DeployWebServicePreviewWith(context.Background(), *deps, plan, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.LogTail = ""
+			if i == 0 {
+				reference = d
+			} else if !reflect.DeepEqual(d, reference) {
+				t.Errorf("deployed = %+v\nwith a save that succeeded %+v", d, reference)
+			}
+			if !tt.wantSend {
+				if len(rec.calls) != 0 {
+					t.Errorf("sent %d calls", len(rec.calls))
+				}
+			} else {
+				if len(rec.calls) != 1 || rec.orgs[0] != "org-1" {
+					t.Fatalf("calls = %d (orgs %v), want one", len(rec.calls), rec.orgs)
+				}
+				got := rec.calls[0]
+				var want []task_previews.PreviewTestUserV1
+				for _, u := range deps.TestUsers.Users(previewID) {
+					want = append(want, task_previews.PreviewTestUserV1{Role: u.Role, Email: u.Email, Password: u.Password})
+				}
+				if got.TaskID != "task-1" || got.JobID != "job-1" || got.PreviewID != previewID || !reflect.DeepEqual(got.Users, want) || len(want) != 2 {
+					t.Errorf("args = %+v, want users %+v", got, want)
+				}
+				if got.Validate() != nil {
+					t.Errorf("sent args that don't validate: %v", got.Validate())
+				}
+				// What may be printed or JSON-encoded of the args never shows a password.
+				encoded, err := json.Marshal(got)
+				if err != nil {
+					t.Fatal(err)
+				}
+				shown := fmt.Sprintf("%v\n%+v\n%#v\n%s\n", got, got, got, got.Users) + string(encoded)
+				assertNotShown(t, "the args", shown, deps.TestUsers.Passwords()...)
+			}
+			if stepLog.String() != tt.wantLine {
+				t.Errorf("log = %q, want %q", stepLog.String(), tt.wantLine)
+			}
+			assertNotShown(t, "the Job log", stepLog.String(), append(deps.TestUsers.Passwords(), "@example.com", "can't find method", "token rejected", "timeout")...)
+		})
+	}
+}
+
+// The tool's deps, in implement and fix runs and QA alike, save the test users
+// with the Job's ID.
+func TestWebServicePreviewDepsSaveTestUsers(t *testing.T) {
+	rec := &recordedSends{}
+	saved := sendTestUsersRPC
+	sendTestUsersRPC = rec.send
+	defer func() { sendTestUsersRPC = saved }()
+	parameters := webPreviewJobParameters(t)
+	jobs.SetParameterValue(parameters, parameters_enums.JobID, "job-7")
+	tools := buildImplementPreviewTools(commandUtils.TaskJobContext{OrganizationID: "o", TaskID: "t"}, parameters, t.TempDir(), io.Discard)
+	if tools.web.SaveTestUsers == nil {
+		t.Fatal("the tool's deps don't save test users")
+	}
+	tools.web.SaveTestUsers("p1", []agenttools.PreviewTestUser{{Role: "admin", Email: "qa-admin-p1@example.com", Password: "pw"}})
+	if len(rec.calls) != 1 || rec.orgs[0] != "o" || rec.calls[0].TaskID != "t" || rec.calls[0].JobID != "job-7" || rec.calls[0].PreviewID != "p1" || len(rec.calls[0].Users) != 1 {
+		t.Errorf("calls = %+v", rec.calls)
 	}
 }

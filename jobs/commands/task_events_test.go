@@ -554,6 +554,7 @@ func TestTheQAGateWithNothingChangedSendsASkippedStage(t *testing.T) {
 // commands and the users' credentials included.
 func backendTestInput() agenttools.WebServicePreviewDeployInput {
 	return agenttools.WebServicePreviewDeployInput{
+		PreviewID: testWebPreviewID,
 		Database: &agenttools.PreviewDatabaseDeploy{
 			PreviewDatabasePlan: agenttools.PreviewDatabasePlan{Engine: "postgres", Version: "16", Image: "postgres:16-alpine"},
 			MigrateCommand:      "DATABASE_URL=postgres://app:hunter2@db:5432/app npm run migrate",
@@ -633,7 +634,7 @@ func TestABackendPreviewDeploySendsWhatItsDeployDid(t *testing.T) {
 	rpc := recordTaskEvents(t)
 	var logs strings.Builder
 	stage := backendTestStage(t, &logs, fakeBackendDeploy{in: backendTestInput(), migrate: 0, seed: 0,
-		deployed: agenttools.WebServicePreviewDeployed{URL: "https://api-preview.example.com", Seed: agenttools.PreviewSeedSucceeded}})
+		deployed: agenttools.WebServicePreviewDeployed{URL: "https://api-preview.example.com", Seed: agenttools.PreviewSeedSucceeded, PreviewID: testWebPreviewID}})
 	if _, err := stage.deployBackends("QA round 1", &agenttools.DeployStaticSitePreviewDeps{Record: &agenttools.PreviewRecord{}}); err != nil {
 		t.Fatal(err)
 	}
@@ -646,7 +647,7 @@ func TestABackendPreviewDeploySendsWhatItsDeployDid(t *testing.T) {
 	}
 	e := events[0]
 	want := tasks.TaskEventPreviewDeployV1{
-		Kind: "backend", URL: "https://api-preview.example.com", OK: true, DatabaseEngine: "postgres 16",
+		Kind: "backend", URL: "https://api-preview.example.com", OK: true, DatabaseEngine: "postgres 16", PreviewID: testWebPreviewID,
 		Migrate: &tasks.TaskEventCommandV1{Ran: true, ExitCode: 0, Summary: "finished (exit code 0) in 14s"},
 		Seed:    &tasks.TaskEventCommandV1{Ran: true, ExitCode: 0, Summary: "finished (exit code 0) in 3s"},
 		Roles:   []string{"admin", "viewer"},
@@ -675,7 +676,7 @@ func TestAFailedBackendPreviewDeploySendsItsFirstLine(t *testing.T) {
 		t.Fatalf("events = %v", eventTypes(events))
 	}
 	p := events[0].PreviewDeploy
-	if p.OK || p.URL != "" || p.Error != "The backend preview's deploy failed: the service didn't become healthy" {
+	if p.OK || p.URL != "" || p.Error != "The backend preview's deploy failed: the service didn't become healthy" || p.PreviewID != testWebPreviewID {
 		t.Errorf("preview deploy = %+v", p)
 	}
 	if p.Migrate == nil || p.Migrate.Ran || p.Migrate.Summary != "not run: no preview migrate command is set for this service (set one in Resources → Services)" {
@@ -823,6 +824,37 @@ func TestObserveSiteDeploys(t *testing.T) {
 	}
 }
 
+// A QA round's site deploys, which the QA run makes with the tool, are sent
+// with the preview id their deploy got from its record.
+func TestAQARoundsSiteDeployEventsNameTheirPreview(t *testing.T) {
+	rpc := recordTaskEvents(t)
+	stage, _ := backendRoundStage(t, []string{"0-acme/web", "1-acme/docs"}, nil)
+	stage.ctx.Entries = []tasks.RepositoryEntry{{Name: "acme/web"}, {Name: "acme/docs"}}
+	jobs.SetParameterValue(stage.parameters, parameters_enums.JobID, "job-round")
+	stage.eventRound = 1
+	stage.spawnQA = func(spec agentboxSpawnSpec) (agentResult, error) {
+		spec.previewDeps.OnPreviewID("0-acme/web", "site-web")
+		spec.onSiteDeployed("0-acme/web", "https://d1.cloudfront.net", nil)
+		spec.previewDeps.OnPreviewID("1-acme/docs", "site-docs")
+		spec.onSiteDeployed("1-acme/docs", "", errors.New("the build failed"))
+		return qaCompleted(signUpPassed), nil
+	}
+	env, err := stage.qaSpawnEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stage.deployAndSpawnQA(1, backendQAImage, t.TempDir(), env); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range sentEvents(t, rpc, "job-round") {
+		got[e.Repo] = e.PreviewDeploy.PreviewID
+	}
+	if want := map[string]string{"acme/web": "site-web", "acme/docs": "site-docs"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("preview ids = %v, want %v", got, want)
+	}
+}
+
 // A build the agent left at "building" is heard once the run ends: finish asks
 // the tool for its result with the call's own arguments.
 func TestObserveSiteDeploysHearsABuildTheAgentNeverCameBackFor(t *testing.T) {
@@ -892,11 +924,57 @@ func TestAFixAttemptThatRunsNoFixForgetsTheLastFixRun(t *testing.T) {
 }
 
 func TestASitePreviewDeployEvent(t *testing.T) {
-	e := previewDeployFinishedEvent(2, previewDeployResult{repo: "acme/web", kind: qaPreviewSite, url: "https://d123.cloudfront.net"})
-	if e.Round != 2 || e.Repo != "acme/web" || e.PreviewDeploy.Kind != "site" || !e.PreviewDeploy.OK || e.PreviewDeploy.Migrate != nil || !e.Bound() {
+	e := previewDeployFinishedEvent(2, previewDeployResult{repo: "acme/web", kind: qaPreviewSite, previewID: "site-1", url: "https://d123.cloudfront.net"})
+	if e.Round != 2 || e.Repo != "acme/web" || e.PreviewDeploy.Kind != "site" || !e.PreviewDeploy.OK || e.PreviewDeploy.Migrate != nil ||
+		e.PreviewDeploy.PreviewID != "site-1" || !e.Bound() {
 		t.Errorf("site deploy = %+v / %+v", e, e.PreviewDeploy)
 	}
 }
+
+// A backend's event names its preview from the moment its record returned
+// an id: the deploy's result, its input or its store, in that order; "" only
+// when it failed before it had one.
+func TestABackendPreviewDeployEventNamesItsPreview(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ensured  string // what the deploy's store returned
+		input    string // the Deploy's input
+		deployed string // the deploy's result
+		want     string
+	}{
+		{name: "deployed", ensured: "p1", input: "p1", deployed: "p1", want: "p1"},
+		{name: "failed in its deploy", ensured: "p1", input: "p1", want: "p1"},
+		{name: "failed before its deploy", ensured: "p1", want: "p1"},
+		{name: "failed before it had an id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps, facts := recordPreviewDeploy(agenttools.DeployWebServicePreviewDeps{Store: fakeEnsuredStore(tc.ensured),
+				Deploy: func(context.Context, agenttools.WebServicePreviewDeployInput) (agenttools.WebServicePreviewDeployOutput, error) {
+					return agenttools.WebServicePreviewDeployOutput{}, nil
+				}})
+			if tc.ensured != "" {
+				deps.Store.EnsurePreview("api")
+			}
+			if tc.input != "" {
+				deps.Deploy(context.Background(), agenttools.WebServicePreviewDeployInput{PreviewID: tc.input})
+			}
+			e := previewDeployFinishedEvent(1, previewDeployResult{repo: "acme/api", kind: qaPreviewBackend, err: errors.New("failed"),
+				details: facts.result(agenttools.WebServicePreviewDeployed{PreviewID: tc.deployed})})
+			if e.PreviewDeploy.PreviewID != tc.want {
+				t.Errorf("preview id = %q, want %q", e.PreviewDeploy.PreviewID, tc.want)
+			}
+		})
+	}
+}
+
+// fakeEnsuredStore returns its id for every service.
+type fakeEnsuredStore string
+
+func (s fakeEnsuredStore) EnsurePreview(string) (string, agenttools.PreviewState, error) {
+	return string(s), agenttools.PreviewState{}, nil
+}
+
+func (fakeEnsuredStore) SavePreview(string, agenttools.PreviewState) {}
 
 // --- pull requests -------------------------------------------------------------
 
@@ -1017,15 +1095,25 @@ func TestPROpenedEventDraftAndInlineComments(t *testing.T) {
 
 var eventSecrets = []string{"hunter2", "admin@acme.test", "QA_ROLE_ADMIN_PASSWORD", "DATABASE_URL", "sk-ant", "ghs_", "FAIL secret-output", "body:", "migrating…", "Running the preview"}
 
-func assertNoSecrets(t *testing.T, events []tasks.TaskEventV1) {
+// assertNoSecrets checks events, encoded as deployment-server gets them and
+// printed, for eventSecrets and extra (such as a preview's test-user
+// passwords).
+func assertNoSecrets(t *testing.T, events []tasks.TaskEventV1, extra ...string) {
 	t.Helper()
 	encoded, err := json.Marshal(events)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range eventSecrets {
-		if strings.Contains(string(encoded), secret) {
-			t.Errorf("an event carries %q: %s", secret, encoded)
+	assertNotShown(t, "an event", string(encoded)+fmt.Sprintf("%+v", events), append(append([]string{}, eventSecrets...), extra...)...)
+}
+
+// assertNotShown checks what a log line, a tool result or the agent's
+// environment shows (shown, of what) for secrets.
+func assertNotShown(t *testing.T, what, shown string, secrets ...string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(shown, secret) {
+			t.Errorf("%s carries %q: %s", what, secret, shown)
 		}
 	}
 }
@@ -1061,18 +1149,34 @@ func TestQAStackRoundSendsAnEventPerPreview(t *testing.T) {
 	f := &fakeStackOps{sites: map[string]string{"0-web": "web"}, backends: map[string]string{"1-api": "api"},
 		links:     []task_previews.StackLinkV1{webLink(urlVar("VITE_API_URL", ""), originVar("CORS_ORIGINS", ","))},
 		deployErr: map[string]error{"backend:1-api": errors.New("The backend preview's deploy failed: the image build failed\nlog tail")}}
-	stage, _, _ := stackStage(t, []string{"acme/web", "acme/api"}, []string{"0-web"}, []string{"1-api"}, f)
-	stage.ctx.Entries = []tasks.RepositoryEntry{{Name: "web"}, {Name: "api"}}
+	f.deployErr["site:2-docs"] = errors.New("the build of docs failed")
+	stage, _, _ := stackStage(t, []string{"acme/web", "acme/api", "acme/docs"}, []string{"0-web", "2-docs"}, []string{"1-api"}, f)
+	stage.ctx.Entries = []tasks.RepositoryEntry{{Name: "web"}, {Name: "api"}, {Name: "docs"}}
+	// The backend's deploy fails after its record returned its id.
+	stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+		return &agenttools.DeployWebServicePreviewDeps{Record: record, LogsWriter: io.Discard, Store: fakeEnsuredStore("api-preview")}
+	}
+	deployBackend := stage.stackOps.deployBackend
+	stage.stackOps.deployBackend = func(ctx context.Context, deps agenttools.DeployWebServicePreviewDeps, p agenttools.WebServicePreviewPlan, vars map[string]string) (agenttools.WebServicePreviewDeployed, error) {
+		deps.Store.EnsurePreview(p.Repository)
+		return deployBackend(ctx, deps, p, vars)
+	}
 	jobs.SetParameterValue(stage.parameters, parameters_enums.JobID, "job-stack")
 	stage.eventRound = 1
 	if _, err := runStackRound(t, stage, 1); err != nil {
 		t.Fatal(err)
 	}
 	events := sentEvents(t, rpc, "job-stack")
-	if len(events) != 2 {
+	if len(events) != 3 {
 		t.Fatalf("events = %v", eventTypes(events))
 	}
-	backend, site := events[0], events[1]
+	backend, site, failedSite := events[0], events[1], events[2]
+	if backend.PreviewDeploy.PreviewID != "api-preview" || site.PreviewDeploy.PreviewID != "site-0-web" {
+		t.Errorf("preview ids: backend %q, site %q", backend.PreviewDeploy.PreviewID, site.PreviewDeploy.PreviewID)
+	}
+	if failedSite.Repo != "docs" || failedSite.PreviewDeploy.OK || failedSite.PreviewDeploy.PreviewID != "site-2-docs" {
+		t.Errorf("failed site = %+v / %+v", failedSite, failedSite.PreviewDeploy)
+	}
 	if backend.Repo != "api" || backend.PreviewDeploy.Kind != "backend" || backend.PreviewDeploy.OK ||
 		backend.PreviewDeploy.Error != "The backend preview's deploy failed: the image build failed" || backend.Now != "QA · preview of api failed" {
 		t.Errorf("backend = %+v / %+v", backend, backend.PreviewDeploy)

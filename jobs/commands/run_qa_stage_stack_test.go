@@ -91,6 +91,9 @@ func (f *fakeStackOps) ops() *qaStackOps {
 		reserveSite: func(_ context.Context, deps agenttools.DeployStaticSitePreviewDeps, p agenttools.StaticSitePreviewPlan) (string, error) {
 			f.event("reserve " + p.Repository)
 			f.siteDeps = append(f.siteDeps, deps)
+			if deps.OnPreviewID != nil {
+				deps.OnPreviewID(p.Repository, "site-"+p.Repository)
+			}
 			if err := f.reserveErr[p.Repository]; err != nil {
 				return "", err
 			}
@@ -99,6 +102,9 @@ func (f *fakeStackOps) ops() *qaStackOps {
 		deploySite: func(_ context.Context, deps agenttools.DeployStaticSitePreviewDeps, p agenttools.StaticSitePreviewPlan, vars map[string]string) (string, error) {
 			f.event("deploy site " + p.Repository)
 			f.siteDeps = append(f.siteDeps, deps)
+			if deps.OnPreviewID != nil {
+				deps.OnPreviewID(p.Repository, "site-"+p.Repository)
+			}
 			f.siteVars[p.Repository] = vars
 			if err := f.deployErr["site:"+p.Repository]; err != nil {
 				return "", err
@@ -823,4 +829,70 @@ func TestQAStackRoundSeeds(t *testing.T) {
 	if got := r.seeds(); !reflect.DeepEqual(got, want) {
 		t.Errorf("seeds = %+v, want %+v", got, want)
 	}
+}
+
+// After each backend preview's deploy the round saves that preview's test
+// users once: all of them when its seed succeeded, none when its seed failed
+// or its deploy failed after it had a preview id, and nothing without one.
+// Every backend's event names its preview; no password reaches the log, an
+// event or the QA run.
+func TestQAStackRoundSavesEachBackendsTestUsers(t *testing.T) {
+	rpc := recordTaskEvents(t)
+	ids := map[string]string{"api": "6611aaaa0000000000000001", "billing": "6611aaaa0000000000000002", "orders": "6611aaaa0000000000000003"}
+	b := seededBackends{ids: ids,
+		seeds:     map[string]agenttools.PreviewSeedOutcome{"api": agenttools.PreviewSeedSucceeded, "billing": agenttools.PreviewSeedFailed, "orders": agenttools.PreviewSeedSucceeded},
+		deployErr: map[string]error{"orders": agenttools.WebPreviewDeployFailed(errors.New("the service didn't become healthy"))}}
+	f := &fakeStackOps{sites: map[string]string{"0-web": "web"}}
+	stage, logs, specs := stackStage(t, nil, []string{"0-web"}, []string{"1-api", "2-billing", "3-orders", "4-users"}, f)
+	deps, entries := b.deps(t, stage.workDirHost, []string{"web", "api", "billing", "orders", "users"}, logs)
+	stage.ctx.Entries = entries
+	stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+		d := *deps
+		d.Record = record
+		return &d
+	}
+	stage.stackOps.planBackend = agenttools.PlanWebServicePreview
+	stage.stackOps.deployBackend = agenttools.DeployWebServicePreviewWith
+	rec := &recordedSends{}
+	stage.sendTestUsers = rec.send
+	jobs.SetParameterValue(stage.parameters, parameters_enums.JobID, "job-qa")
+	stage.eventRound = 1
+	if _, err := runStackRound(t, stage, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	var want []task_previews.PreviewTestUserV1
+	for _, u := range stage.testUsers.Users(ids["api"]) {
+		want = append(want, task_previews.PreviewTestUserV1{Role: u.Role, Email: u.Email, Password: u.Password})
+	}
+	if len(want) != 2 {
+		t.Fatalf("api's test users = %v", want)
+	}
+	wantCalls := []task_previews.SaveTestUsersArgsV1{
+		{TaskID: "task-1", JobID: "job-qa", PreviewID: ids["api"], Users: want},
+		{TaskID: "task-1", JobID: "job-qa", PreviewID: ids["billing"], Users: []task_previews.PreviewTestUserV1{}},
+		{TaskID: "task-1", JobID: "job-qa", PreviewID: ids["orders"], Users: []task_previews.PreviewTestUserV1{}},
+	}
+	if !reflect.DeepEqual(rec.calls, wantCalls) {
+		t.Errorf("sends = %+v\nwant %+v", rec.calls, wantCalls)
+	}
+
+	gotIDs := map[string]string{}
+	for _, e := range sentEvents(t, rpc, "job-qa") {
+		if e.PreviewDeploy != nil {
+			gotIDs[e.PreviewDeploy.Kind+":"+e.Repo] = e.PreviewDeploy.PreviewID
+		}
+	}
+	wantIDs := map[string]string{"site:web": "site-0-web", "backend:api": ids["api"], "backend:billing": ids["billing"],
+		"backend:orders": ids["orders"], "backend:users": ""}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Errorf("preview ids = %v\nwant %v", gotIDs, wantIDs)
+	}
+	passwords := stage.testUsers.Passwords()
+	assertNoSecrets(t, sentEvents(t, rpc, "job-qa"), passwords...)
+	shown := logs.String()
+	for _, spec := range *specs {
+		shown += strings.Join(spec.env, "\n")
+	}
+	assertNotShown(t, "the Job log or the QA run", shown, passwords...)
 }

@@ -17,6 +17,19 @@ type fakeTaskPreviews struct {
 
 	gotCompanions   chan task_previews.CompanionBackendsArgsV1
 	companionsReply task_previews.CompanionBackendsReplyV1
+
+	gotTestUsers chan task_previews.SaveTestUsersArgsV1
+	// stallTestUsers, when set, holds SaveTestUsersV1 until it's closed.
+	stallTestUsers chan struct{}
+}
+
+func (f *fakeTaskPreviews) SaveTestUsersV1(args *task_previews.SaveTestUsersArgsV1, reply *task_previews.SaveTestUsersReplyV1) error {
+	if f.stallTestUsers != nil {
+		<-f.stallTestUsers
+	}
+	f.gotTestUsers <- *args
+	reply.Stored = len(args.Users)
+	return nil
 }
 
 func (f *fakeTaskPreviews) CompanionBackendsV1(args *task_previews.CompanionBackendsArgsV1, reply *task_previews.CompanionBackendsReplyV1) error {
@@ -109,5 +122,47 @@ func TestCompanionBackendsCallsTheMethodOnItsOwnConnection(t *testing.T) {
 func TestCompanionBackendsWhenDisconnected(t *testing.T) {
 	if _, err := (&RunnerClient{}).CompanionBackends("org", "task", nil, nil, "eu-west-1", time.Second); err != ErrConnection {
 		t.Errorf("err = %v, want ErrConnection", err)
+	}
+}
+
+// SaveTestUsers calls TaskPreviews.SaveTestUsersV1 on its own connection with
+// the runner's token and every user's password (gob ignores json:"-"); a
+// server that doesn't answer within the timeout fails the call.
+func TestSaveTestUsersCallsTheMethodOnItsOwnConnection(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	f := &fakeTaskPreviews{gotTestUsers: make(chan task_previews.SaveTestUsersArgsV1, 1)}
+	srv := rpc.NewServer()
+	if err := srv.RegisterName("TaskPreviews", f); err != nil {
+		t.Fatal(err)
+	}
+	go srv.Accept(listener)
+
+	r := &RunnerClient{isConnected: true, token: "tok", dial: dialerFor(Options{Service: listener.Addr().String()})}
+	users := []task_previews.PreviewTestUserV1{{Role: "admin", Email: "qa-admin-p1@example.com", Password: "pw-admin"}}
+	args := task_previews.SaveTestUsersArgsV1{TaskID: "task", JobID: "job", PreviewID: "p1", Users: users}
+	reply, err := r.SaveTestUsers("org", args, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.Stored != 1 {
+		t.Errorf("reply = %+v", reply)
+	}
+	got := <-f.gotTestUsers
+	if got.Token != "tok" || got.OrganizationID != "org" || got.TaskID != "task" || got.JobID != "job" || got.PreviewID != "p1" ||
+		!reflect.DeepEqual(got.Users, users) {
+		t.Errorf("args = %+v", got)
+	}
+
+	f.stallTestUsers = make(chan struct{})
+	defer close(f.stallTestUsers)
+	if _, err := r.SaveTestUsers("org", args, 100*time.Millisecond); err == nil {
+		t.Error("a stalled call succeeded")
+	}
+	if _, err := (&RunnerClient{}).SaveTestUsers("org", args, time.Second); err != ErrConnection {
+		t.Errorf("disconnected: err = %v, want ErrConnection", err)
 	}
 }

@@ -184,6 +184,8 @@ type qaStackRound struct {
 	// backendDetails is what the failing backend deploy did, for fail's
 	// progress event; nil outside that deploy.
 	backendDetails *previewDeployDetails
+	// siteIDs are the preview ids of the round's sites (siteDeps.OnPreviewID).
+	siteIDs *sitePreviewIDs
 }
 
 // deployStackAndSpawnQA is a stack-path QA round once its directory is ready: it
@@ -246,6 +248,8 @@ func (s *qaStage) deployStack(label string, readsBackendBrowserRoles, companions
 	ctx, cancel := s.stopContext()
 	defer cancel()
 	r := &qaStackRound{stage: s, label: label, ops: s.qaStackOps(), ctx: ctx, siteDeps: *previewDeps, webDeps: *s.roundWebPreviewDeps(previewDeps), readsBackendBrowserRoles: readsBackendBrowserRoles}
+	r.siteIDs = newSitePreviewIDs()
+	r.siteDeps.OnPreviewID = r.siteIDs.observe
 	r.plan()
 	if companions {
 		s.lookupCompanions(r)
@@ -372,7 +376,11 @@ func (r *qaStackRound) fail(p *qaStackPreview, kind string, err error) {
 	}
 	io.WriteString(r.stage.logsWriter, fmt.Sprintf("%s: %s failed to deploy: %s\n", r.label, what, err))
 	p.err = qaPreviewError(err)
-	r.stage.emitPreviewDeploy(previewDeployResult{repo: r.stage.entryName(p.repository), kind: kind, err: err, details: r.backendDetails})
+	previewID := ""
+	if kind == qaPreviewSite {
+		previewID = r.siteIDs.get(p.repository)
+	}
+	r.stage.emitPreviewDeploy(previewDeployResult{repo: r.stage.entryName(p.repository), kind: kind, previewID: previewID, err: err, details: r.backendDetails})
 }
 
 // deploy reserves the linked sites' addresses, then deploys the backends, then
@@ -535,7 +543,7 @@ func (r *qaStackRound) deploySites() error {
 		site.url = url
 		r.siteDeps.Record.AddURL(url)
 		io.WriteString(r.stage.logsWriter, fmt.Sprintf("%s: the preview of %s is deployed at %s\n", r.label, site.repository, url))
-		r.stage.emitPreviewDeploy(previewDeployResult{repo: r.stage.entryName(site.repository), kind: qaPreviewSite, url: url})
+		r.stage.emitPreviewDeploy(previewDeployResult{repo: r.stage.entryName(site.repository), kind: qaPreviewSite, previewID: r.siteIDs.get(site.repository), url: url})
 	}
 	return nil
 }

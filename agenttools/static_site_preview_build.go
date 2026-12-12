@@ -400,6 +400,7 @@ func buildRunnerBuiltPreview(ctx context.Context, deps DeployStaticSitePreviewDe
 	if deps.BuildSite == nil {
 		return fail(fmt.Errorf("deployment.io can't build previews here"))
 	}
+	deps = withPreviewIDObserved(deps, p.repository)
 	copyDir, err := PreviewBuildSource(ctx, deps, p.repository)
 	if copyDir != "" {
 		defer os.RemoveAll(copyDir)

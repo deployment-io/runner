@@ -286,8 +286,11 @@ type qaStage struct {
 	webPreviewDeps func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps
 	deployBackend  func(ctx context.Context, deps agenttools.DeployWebServicePreviewDeps, repository string) (agenttools.WebServicePreviewDeployed, error)
 	spawnQA        func(spec agentboxSpawnSpec) (agentResult, error)
-	cacheExists    func(name string) bool
-	reviewer       func(rs *reviewStage)
+	// sendTestUsers sends a backend preview's test users (nil:
+	// TaskPreviews.SaveTestUsersV1).
+	sendTestUsers sendTestUsers
+	cacheExists   func(name string) bool
+	reviewer      func(rs *reviewStage)
 	// crossRepoSource makes a dependency's build source (nil:
 	// agenttools.PreviewBuildSource); crossRepoDocker runs a cross-repo build's
 	// container (nil: Docker's).

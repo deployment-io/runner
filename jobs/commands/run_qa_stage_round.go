@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/deployment-io/deployment-runner-kit/enums/parameters_enums"
@@ -70,6 +71,8 @@ func (s *qaStage) deployAndSpawnQA(round int, imageRef, qaDir string, env []stri
 		s.roundMergeResults = mergeResults.results()
 	}()
 	previewDeps.MergeResult = mergeResults
+	siteIDs := newSitePreviewIDs()
+	previewDeps.OnPreviewID = siteIDs.observe
 	label := fmt.Sprintf("QA round %d", round)
 	backends, err := s.deployBackends(label, previewDeps)
 	if err != nil {
@@ -80,7 +83,7 @@ func (s *qaStage) deployAndSpawnQA(round int, imageRef, qaDir string, env []stri
 	spec.onSiteDeployed = func(repository, url string, err error) {
 		// A repository outside the Task is refused by the tool: no preview.
 		if name, ok := s.taskEntryName(repository); ok {
-			s.emitPreviewDeploy(previewDeployResult{repo: name, kind: qaPreviewSite, url: url, err: err})
+			s.emitPreviewDeploy(previewDeployResult{repo: name, kind: qaPreviewSite, previewID: siteIDs.get(repository), url: url, err: err})
 		}
 	}
 	return s.spawnQARound(label, spec)
@@ -157,6 +160,30 @@ func (s *qaStage) deployBackends(label string, previewDeps *agenttools.DeploySta
 	return out, nil
 }
 
+// sitePreviewIDs are the preview ids a round's site deploys got, by
+// repository ("<idx>-<name>"): DeployStaticSitePreviewDeps.OnPreviewID.
+type sitePreviewIDs struct {
+	mu           sync.Mutex
+	byRepository map[string]string
+}
+
+func newSitePreviewIDs() *sitePreviewIDs {
+	return &sitePreviewIDs{byRepository: map[string]string{}}
+}
+
+func (ids *sitePreviewIDs) observe(repository, previewID string) {
+	ids.mu.Lock()
+	defer ids.mu.Unlock()
+	ids.byRepository[repository] = previewID
+}
+
+// get is repository's preview id; "" when its deploy got none.
+func (ids *sitePreviewIDs) get(repository string) string {
+	ids.mu.Lock()
+	defer ids.mu.Unlock()
+	return ids.byRepository[repository]
+}
+
 // emitPreviewDeploy queues the running round's preview_deploy_finished event.
 func (s *qaStage) emitPreviewDeploy(r previewDeployResult) {
 	s.emitEvent(previewDeployFinishedEvent(s.eventRound, r))
@@ -199,7 +226,7 @@ func qaFirstErrorLine(err error, max int) string {
 
 // roundWebPreviewDeps is a round's backend deploy deps: the tool's, around the
 // round's preview record, with its merge results and the stage's distributions
-// and test users.
+// and test users, saving those test users for the Job.
 func (s *qaStage) roundWebPreviewDeps(previewDeps *agenttools.DeployStaticSitePreviewDeps) *agenttools.DeployWebServicePreviewDeps {
 	var deps *agenttools.DeployWebServicePreviewDeps
 	if s.webPreviewDeps != nil {
@@ -216,6 +243,11 @@ func (s *qaStage) roundWebPreviewDeps(previewDeps *agenttools.DeployStaticSitePr
 		s.testUsers = agenttools.NewPreviewTestUsers()
 	}
 	deps.TestUsers = s.testUsers
+	saver := newPreviewTestUsersSaver(s.ctx, s.parameters, s.logsWriter)
+	if s.sendTestUsers != nil {
+		saver.send = s.sendTestUsers
+	}
+	deps.SaveTestUsers = saver.save
 	return deps
 }
 

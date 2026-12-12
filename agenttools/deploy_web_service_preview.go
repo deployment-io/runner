@@ -94,6 +94,13 @@ type DeployWebServicePreviewDeps struct {
 	// only, for a backend built against another repository's change; nil
 	// (implement and fix runs, production) builds the copy as it is.
 	PrepareBuild func(ctx context.Context, repository, buildDir, serviceDir string) error
+
+	// SaveTestUsers, when set, is told once per deploy that got a preview id the
+	// test users that preview's seed created: every user TestUsers has for it
+	// when the seed succeeded and the deploy didn't fail, else none. It gets
+	// passwords, so it never logs them, and it can't fail the deploy. Nil: not
+	// saved.
+	SaveTestUsers func(previewID string, users []PreviewTestUser)
 }
 
 // WebPreviewDistributions are the CloudFront distributions created by the deploys
@@ -545,7 +552,34 @@ func runWebServicePreview(ctx context.Context, deps DeployWebServicePreviewDeps,
 	if err != nil {
 		return WebServicePreviewDeployed{}, fmt.Errorf("ensure preview record: %w", err)
 	}
+	if deps.TestUsers == nil {
+		// The seed's users, kept for saveTestUsers.
+		deps.TestUsers = NewPreviewTestUsers()
+	}
+	deployed, err := deployWebServicePreviewAs(ctx, deps, p, previewID, existing)
+	saveTestUsers(deps, previewID, deployed.Seed, err)
+	return deployed, err
+}
+
+// saveTestUsers hands deps.SaveTestUsers the test users of the preview
+// previewID: those deps.TestUsers has for it when its seed succeeded and the
+// deploy didn't fail (deployErr), else none.
+func saveTestUsers(deps DeployWebServicePreviewDeps, previewID string, seed PreviewSeedOutcome, deployErr error) {
+	if deps.SaveTestUsers == nil {
+		return
+	}
+	users := []PreviewTestUser{}
+	if deployErr == nil && seed == PreviewSeedSucceeded {
+		users = append(users, deps.TestUsers.Users(previewID)...)
+	}
+	deps.SaveTestUsers(previewID, users)
+}
+
+// deployWebServicePreviewAs is runWebServicePreview's deploy of p as the
+// preview previewID, which has existing on record.
+func deployWebServicePreviewAs(ctx context.Context, deps DeployWebServicePreviewDeps, p webServicePreviewPlan, previewID string, existing PreviewState) (WebServicePreviewDeployed, error) {
 	existing = deps.Distributions.fill(previewID, existing)
+	var err error
 	var copyDir string
 	if p.checkout != nil {
 		copyDir, err = companionBuildSource(ctx, deps, p)

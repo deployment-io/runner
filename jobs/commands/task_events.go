@@ -288,9 +288,10 @@ func qaRoundStartedEvent(round int) tasks.TaskEventV1 {
 }
 
 // previewDeployDetails is what a backend preview's deploy did with its
-// database, migrate and seed commands (previewDeployFacts), and the roles it
-// seeded.
+// database, migrate and seed commands (previewDeployFacts), the roles it
+// seeded and its preview id ("" when it failed before it had one).
 type previewDeployDetails struct {
+	previewID      string
 	databaseEngine string
 	migrate        *tasks.TaskEventCommandV1
 	seed           *tasks.TaskEventCommandV1
@@ -298,20 +299,22 @@ type previewDeployDetails struct {
 }
 
 // previewDeployResult is how one preview's deploy ended: the repository's
-// full name, the kind of preview, its URL or its error, and — for a backend —
-// what its deploy did.
+// full name, the kind of preview, its preview id ("" when it has none; a
+// backend's is in details), its URL or its error, and — for a backend — what
+// its deploy did.
 type previewDeployResult struct {
-	repo    string
-	kind    string
-	url     string
-	err     error
-	details *previewDeployDetails
+	repo      string
+	kind      string
+	previewID string
+	url       string
+	err       error
+	details   *previewDeployDetails
 }
 
 // previewDeployFinishedEvent is one preview's deploy in a QA round: its URL on
 // success, the first line of its failure otherwise.
 func previewDeployFinishedEvent(round int, r previewDeployResult) tasks.TaskEventV1 {
-	payload := &tasks.TaskEventPreviewDeployV1{Kind: r.kind, OK: r.err == nil, Roles: []string{}}
+	payload := &tasks.TaskEventPreviewDeployV1{Kind: r.kind, OK: r.err == nil, Roles: []string{}, PreviewID: r.previewID}
 	now := fmt.Sprintf("QA · preview of %s deployed", r.repo)
 	if r.err == nil {
 		payload.URL = r.url
@@ -320,6 +323,9 @@ func previewDeployFinishedEvent(round int, r previewDeployResult) tasks.TaskEven
 		now = fmt.Sprintf("QA · preview of %s failed", r.repo)
 	}
 	if d := r.details; d != nil {
+		if payload.PreviewID == "" {
+			payload.PreviewID = d.previewID
+		}
 		payload.DatabaseEngine = d.databaseEngine
 		payload.Migrate = d.migrate
 		payload.Seed = d.seed
@@ -357,11 +363,17 @@ type previewDeployFacts struct {
 	mu        sync.Mutex
 	details   previewDeployDetails
 	seedRoles []string
+	// previewID is the id the deploy's preview record has, once it has one.
+	previewID string
 }
 
-// recordPreviewDeploy is deps with its Deploy recording into the returned facts.
+// recordPreviewDeploy is deps with its Store and Deploy recording into the
+// returned facts.
 func recordPreviewDeploy(deps agenttools.DeployWebServicePreviewDeps) (agenttools.DeployWebServicePreviewDeps, *previewDeployFacts) {
 	facts := &previewDeployFacts{}
+	if deps.Store != nil {
+		deps.Store = previewFactsStore{PreviewStore: deps.Store, facts: facts}
+	}
 	deploy := deps.Deploy
 	if deploy == nil {
 		return deps, facts
@@ -382,6 +394,9 @@ func (f *previewDeployFacts) start(in agenttools.WebServicePreviewDeployInput) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.details, f.seedRoles = previewDeployDetails{}, nil
+	if in.PreviewID != "" {
+		f.previewID = in.PreviewID
+	}
 	if db := in.Database; db != nil {
 		// As agenttools' "Preview database: <engine> <version> (…)" line.
 		f.details.databaseEngine = strings.TrimSpace(db.Engine + " " + db.Version)
@@ -414,6 +429,10 @@ func (f *previewDeployFacts) result(d agenttools.WebServicePreviewDeployed) *pre
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	details := f.details
+	details.previewID = f.previewID
+	if d.PreviewID != "" {
+		details.previewID = d.PreviewID
+	}
 	if s := details.seed; s != nil && s.Ran && s.ExitCode == 0 {
 		details.roles = append([]string{}, f.seedRoles...)
 	}
@@ -421,6 +440,24 @@ func (f *previewDeployFacts) result(d agenttools.WebServicePreviewDeployed) *pre
 		details.seed = &tasks.TaskEventCommandV1{Summary: "not run: " + d.TestUsers}
 	}
 	return &details
+}
+
+// previewFactsStore is a backend preview deploy's preview store, recording
+// the preview id it returns so a deploy failing after it has one still names
+// its preview.
+type previewFactsStore struct {
+	agenttools.PreviewStore
+	facts *previewDeployFacts
+}
+
+func (s previewFactsStore) EnsurePreview(serviceName string) (string, agenttools.PreviewState, error) {
+	id, existing, err := s.PreviewStore.EnsurePreview(serviceName)
+	if err == nil && id != "" {
+		s.facts.mu.Lock()
+		s.facts.previewID = id
+		s.facts.mu.Unlock()
+	}
+	return id, existing, err
 }
 
 // previewCommandLog is a backend preview deploy's log writer, unchanged, with
