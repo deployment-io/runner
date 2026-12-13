@@ -12,7 +12,6 @@ import (
 
 	"github.com/deployment-io/deployment-runner-kit/enums/parameters_enums"
 	"github.com/deployment-io/deployment-runner-kit/jobs"
-	"github.com/deployment-io/deployment-runner-kit/task_previews"
 	"github.com/deployment-io/deployment-runner-kit/tasks"
 	"github.com/deployment-io/deployment-runner-kit/types"
 	"github.com/deployment-io/deployment-runner/agenttools"
@@ -137,19 +136,21 @@ func (rq *RunQAStage) Run(parameters map[string]interface{}, logsWriter io.Write
 	defer cleanupQAStageSiblings(workDirHost)
 	qaParams, qaFailure := qaParameters(parameters)
 	stage := &qaStage{
-		ctx:         ctx,
-		parameters:  parameters,
-		workDirHost: workDirHost,
-		logsWriter:  logsWriter,
-		qaParams:    qaParams,
-		qaFailure:   qaFailure,
-		deadline:    time.Now().Add(qaStageBudget),
-		// One memo for every round, as the tool keeps one per agent run.
-		webDistributions:    agenttools.NewWebPreviewDistributions(),
-		staticDistributions: agenttools.NewWebPreviewDistributions(),
-		testUsers:           agenttools.NewPreviewTestUsers(),
-		stopSignal:          rq.stopSignal,
-		progressSink:        rq.progressSink,
+		stackDeployer: stackDeployer{
+			ctx:         ctx,
+			parameters:  parameters,
+			workDirHost: workDirHost,
+			logsWriter:  logsWriter,
+			// One memo for every round, as the tool keeps one per agent run.
+			webDistributions:    agenttools.NewWebPreviewDistributions(),
+			staticDistributions: agenttools.NewWebPreviewDistributions(),
+			testUsers:           agenttools.NewPreviewTestUsers(),
+			stopSignal:          rq.stopSignal,
+		},
+		qaParams:     qaParams,
+		qaFailure:    qaFailure,
+		deadline:     time.Now().Add(qaStageBudget),
+		progressSink: rq.progressSink,
 	}
 	return stage.run()
 }
@@ -187,42 +188,19 @@ func cleanupQAStageSiblings(workDirHost string) {
 	_ = os.RemoveAll(filepath.Join(workDirHost, reviewFixDiffDirName))
 }
 
-// qaStage holds one Step's QA stage.
+// qaStage holds one Step's QA stage. Its stackDeployer is what deploys the
+// stack-path rounds' previews (stack_deployer.go).
 type qaStage struct {
-	ctx         commandUtils.TaskJobContext
-	parameters  map[string]interface{}
-	workDirHost string
-	logsWriter  io.Writer
+	stackDeployer
 	// qaParams is the QA view (qaParameters), nil when the Job names no QA
 	// agent; qaFailure is why the named QA agent cannot run, or "".
 	qaParams     map[string]interface{}
 	qaFailure    string
 	deadline     time.Time
-	stopSignal   <-chan struct{}
 	progressSink func(jobs.LiveProgressV1)
 	// contextCopyDir is the stage's read-only copy of the deployment context,
 	// bound at /work/context in every QA round and the review round, or "".
 	contextCopyDir string
-	// repositories is QA_REPOSITORIES: the changed, buildable repositories.
-	repositories []string
-	// backends are the changed repositories the runner deploys as backend
-	// previews before each QA round, in work-dir order.
-	backends []string
-	// droppedBackends are, in the stack path, the backends the gate left out
-	// because they use a library of another changed repository: each round
-	// reports them as backend previews that couldn't be planned.
-	droppedBackends []droppedBackend
-	// linkedBackends are, in the stack path, the kept backends that use a
-	// library of another changed repository: each deploy of one builds it
-	// against this Task's change (crossRepoPrepareBuild).
-	linkedBackends []linkedBackend
-	// webDistributions is the stage's one memo of the backend previews'
-	// CloudFront distributions, shared by every round's deploys so a
-	// re-deploy keeps its URL (see agenttools.WebPreviewDistributions).
-	webDistributions *agenttools.WebPreviewDistributions
-	// testUsers are the backend previews' test users, shared by every round's
-	// deploys as webDistributions is, so a re-seed sets the same passwords.
-	testUsers *agenttools.PreviewTestUsers
 	// roundSignIns are, in the stack path, the last round's backends QA may
 	// sign in at (qaStackRound.signIns).
 	roundSignIns []agenttools.APISignInPreview
@@ -239,23 +217,6 @@ type qaStage struct {
 	// stack is the stack path (minPreviewsQAAgentboxVersion): the runner deploys
 	// every site and backend preview itself and the QA run gets QA_PREVIEWS.
 	stack bool
-	// staticDistributions is the stack path's memo of the site previews'
-	// distributions, shared by every round as webDistributions is.
-	staticDistributions *agenttools.WebPreviewDistributions
-	// wiring is how the stack's previews connect, looked up once per stage
-	// (wiringLooked); wiringFailed when the lookup failed.
-	wiring       task_previews.StackWiringReplyV1
-	wiringLooked bool
-	wiringFailed bool
-	// companions are the stage's companion backends and companionsNotDeployed
-	// the site variables with none, looked up once per stage (companionsLooked)
-	// with an agentbox that reads them.
-	companions            []*qaCompanion
-	companionsNotDeployed []task_previews.CompanionNotDeployedV1
-	companionsLooked      bool
-	// companionTimeout bounds a companion's source fetch; 0 is
-	// qaCompanionSourceTimeout. Tests only.
-	companionTimeout time.Duration
 
 	out *qaOutput
 	// screenshots are each QA round's screenshot store, by round number (nil
@@ -272,43 +233,17 @@ type qaStage struct {
 	fixStage *reviewStage
 
 	// Test seams; nil means the real thing. runQA is one QA round; runFix is
-	// the fix run, handed its prompt; checkPreview is the buildability check
-	// for one repository; cacheExists says whether the Step's cache volume is
-	// still there; reviewer configures the review round's stage.
-	runQA        func(round int) (agentResult, error)
-	runFix       func(prompt string) (agentResult, error)
-	checkPreview func(repository string) agenttools.RunnerBuiltPreviewCheck
-	// checkBackend is the backend check for one repository (nil: it has a
-	// backend preview); webPreviewDeps builds a round's backend deploy deps
-	// around its preview record; deployBackend deploys one backend; spawnQA
-	// runs a round's container.
-	checkBackend   func(repository string) error
-	webPreviewDeps func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps
-	deployBackend  func(ctx context.Context, deps agenttools.DeployWebServicePreviewDeps, repository string) (agenttools.WebServicePreviewDeployed, error)
-	spawnQA        func(spec agentboxSpawnSpec) (agentResult, error)
-	// sendTestUsers sends a backend preview's test users (nil:
-	// TaskPreviews.SaveTestUsersV1).
-	sendTestUsers sendTestUsers
-	cacheExists   func(name string) bool
-	reviewer      func(rs *reviewStage)
-	// crossRepoSource makes a dependency's build source (nil:
-	// agenttools.PreviewBuildSource); crossRepoDocker runs a cross-repo build's
-	// container (nil: Docker's).
-	crossRepoSource func(ctx context.Context, deps agenttools.DeployStaticSitePreviewDeps, repository string) (string, error)
-	crossRepoDocker *crossRepoDocker
+	// the fix run, handed its prompt; reviewer configures the review round's
+	// stage.
+	runQA    func(round int) (agentResult, error)
+	runFix   func(prompt string) (agentResult, error)
+	reviewer func(rs *reviewStage)
+	// deployBackend deploys one backend; spawnQA runs a round's container.
+	deployBackend func(ctx context.Context, deps agenttools.DeployWebServicePreviewDeps, repository string) (agenttools.WebServicePreviewDeployed, error)
+	spawnQA       func(spec agentboxSpawnSpec) (agentResult, error)
 	// prefetchBrowser starts the QA browser image's download before round 1;
 	// nil is runnerVerifyBrowser.prefetch.
 	prefetchBrowser func(ctx context.Context, jobRef string, logsWriter io.Writer)
-	// fixTreesTmpRoot and fixTreesGit are the fix trees' and the gate's
-	// temporary root and git binary; "" means the defaults. Tests only.
-	fixTreesTmpRoot string
-	fixTreesGit     string
-	// mergeFetchSource is where a QA round's merge result fetches the base
-	// branch from, and the secret to scrub; nil means the installation token.
-	// Tests only.
-	mergeFetchSource func(ctx context.Context, entry tasks.RepositoryEntry) (string, string, error)
-	// stackOps are the stack path's lookups and deploys; nil means the real ones.
-	stackOps *qaStackOps
 
 	// roundMergeResults is what the running QA round's previews were built
 	// from, set when the round ends.
@@ -321,8 +256,6 @@ type qaStage struct {
 	// with no backend preview, set when its deploys end.
 	roundCompanions          []qaCompanionOutput
 	roundBackendsNotDeployed []qaBackendNotDeployedOutput
-	// eventRound is the running round's number, for its progress events.
-	eventRound int
 	// pendingRound is round 1 when it is sent back for a fix: whether it is the
 	// reported round is known only once the next round starts or the stage
 	// finishes, so its qa_round_finished event waits until then.
@@ -587,7 +520,7 @@ func (s *qaStage) emitPendingRound(final bool) {
 }
 
 // emitEvent queues one of the stage's progress events on the Step's sender.
-func (s *qaStage) emitEvent(e tasks.TaskEventV1) {
+func (s *stackDeployer) emitEvent(e tasks.TaskEventV1) {
 	emitTaskEvent(s.parameters, s.ctx, s.logsWriter, e)
 }
 

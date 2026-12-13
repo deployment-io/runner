@@ -46,7 +46,7 @@ type qaStackOps struct {
 
 // qaStackOps is the stage's stack operations: the test seam's, or the tools'
 // own plans and deploys and deployment-server's StackWiringV1.
-func (s *qaStage) qaStackOps() qaStackOps {
+func (s *stackDeployer) qaStackOps() qaStackOps {
 	if s.stackOps != nil {
 		return *s.stackOps
 	}
@@ -167,7 +167,7 @@ type qaStackPreview struct {
 
 // qaStackRound is one stack-path round's deploys.
 type qaStackRound struct {
-	stage    *qaStage
+	stage    *stackDeployer
 	label    string
 	ops      qaStackOps
 	ctx      context.Context
@@ -186,6 +186,9 @@ type qaStackRound struct {
 	backendDetails *previewDeployDetails
 	// siteIDs are the preview ids of the round's sites (siteDeps.OnPreviewID).
 	siteIDs *sitePreviewIDs
+	// allOrNothing deploys no site once a backend preview failed
+	// (stackDeployOptions.allOrNothing).
+	allOrNothing bool
 }
 
 // deployStackAndSpawnQA is a stack-path QA round once its directory is ready: it
@@ -245,19 +248,8 @@ func hasDeployedBackend(previews []qaPreview) bool {
 // companion backends too. It returns QA_PREVIEWS' entries, or an error when the
 // user stopped the Step or no preview deployed.
 func (s *qaStage) deployStack(label string, readsBackendBrowserRoles, companions bool, previewDeps *agenttools.DeployStaticSitePreviewDeps) ([]qaPreview, error) {
-	ctx, cancel := s.stopContext()
-	defer cancel()
-	r := &qaStackRound{stage: s, label: label, ops: s.qaStackOps(), ctx: ctx, siteDeps: *previewDeps, webDeps: *s.roundWebPreviewDeps(previewDeps), readsBackendBrowserRoles: readsBackendBrowserRoles}
-	r.siteIDs = newSitePreviewIDs()
-	r.siteDeps.OnPreviewID = r.siteIDs.observe
-	r.plan()
-	if companions {
-		s.lookupCompanions(r)
-		r.planCompanions()
-	}
-	reply, lookupFailed := s.stackWiringReply(r.ops)
-	r.pairs = withCompanionPairs(pairStack(r.sites, r.taskBackends(), reply.Links, lookupFailed), r.sites, r.companions)
-	if err := r.deploy(); err != nil {
+	r, err := s.deployPreviewStack(stackDeployOptions{label: label, readsBackendBrowserRoles: readsBackendBrowserRoles, companions: companions}, previewDeps)
+	if err != nil {
 		return nil, err
 	}
 	if companions {
@@ -280,9 +272,57 @@ func (s *qaStage) deployStack(label string, readsBackendBrowserRoles, companions
 	return previews, fmt.Errorf("no preview deployed: %s", previews[0].Error)
 }
 
+// stackDeployOptions are how deployPreviewStack deploys: label starts its log
+// lines; readsBackendBrowserRoles is qaStackRound's; companions deploys the
+// stack's companion backends too; allOrNothing deploys no site once a backend
+// preview failed (stackBackendFailedError).
+type stackDeployOptions struct {
+	label                    string
+	readsBackendBrowserRoles bool
+	companions               bool
+	allOrNothing             bool
+}
+
+// deployPreviewStack plans every site and backend preview of the stack (and,
+// with o.companions, its companion backends), looks up how they connect and
+// deploys them: sites reserved, then backends with their seeds, then sites.
+// previewDeps are the sites' deploy deps, which the backends' are built
+// around. It returns the deployed round, or an error when the user stopped the
+// Job or, with o.allOrNothing, a backend preview failed.
+func (s *stackDeployer) deployPreviewStack(o stackDeployOptions, previewDeps *agenttools.DeployStaticSitePreviewDeps) (*qaStackRound, error) {
+	ctx, cancel := s.stopContext()
+	defer cancel()
+	r := &qaStackRound{stage: s, label: o.label, ops: s.qaStackOps(), ctx: ctx, siteDeps: *previewDeps, webDeps: *s.roundWebPreviewDeps(previewDeps),
+		readsBackendBrowserRoles: o.readsBackendBrowserRoles, allOrNothing: o.allOrNothing}
+	r.siteIDs = newSitePreviewIDs()
+	r.siteDeps.OnPreviewID = r.siteIDs.observe
+	r.plan()
+	if o.companions {
+		s.lookupCompanions(r)
+		r.planCompanions()
+	}
+	reply, lookupFailed := s.stackWiringReply(r.ops)
+	r.pairs = withCompanionPairs(pairStack(r.sites, r.taskBackends(), reply.Links, lookupFailed), r.sites, r.companions)
+	if err := r.deploy(); err != nil {
+		return r, err
+	}
+	return r, nil
+}
+
+// stackBackendFailedError is an all-or-nothing deploy stopped before its sites:
+// the first of its backend previews that failed, by Task repository name (a
+// companion's repository name for a companion), and why (qaPreviewError).
+type stackBackendFailedError struct {
+	repository, reason string
+}
+
+func (e stackBackendFailedError) Error() string {
+	return fmt.Sprintf("the backend preview of %s failed to deploy: %s", e.repository, e.reason)
+}
+
 // stackWiringReply is how the stack's previews connect, looked up once per
 // stage when it has a site and a backend; true when the lookup failed.
-func (s *qaStage) stackWiringReply(ops qaStackOps) (task_previews.StackWiringReplyV1, bool) {
+func (s *stackDeployer) stackWiringReply(ops qaStackOps) (task_previews.StackWiringReplyV1, bool) {
 	if len(s.repositories) == 0 || len(s.stackBackends()) == 0 {
 		return task_previews.StackWiringReplyV1{}, false
 	}
@@ -290,7 +330,7 @@ func (s *qaStage) stackWiringReply(ops qaStackOps) (task_previews.StackWiringRep
 		s.wiringLooked = true
 		reply, err := ops.wiring(s.stackRepositoriesArg())
 		if err != nil {
-			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: couldn't look up how the previews connect: %s\n", err))
+			io.WriteString(s.logsWriter, fmt.Sprintf("%s: couldn't look up how the previews connect: %s\n", s.logPrefix("QA stage"), err))
 			s.wiringFailed = true
 		} else {
 			s.wiring = reply
@@ -345,7 +385,7 @@ func (r *qaStackRound) taskBackends() []*qaStackPreview {
 
 // linkedBackend is the gate's record of repository when it is a backend built
 // against this Task's change of its dependencies.
-func (s *qaStage) linkedBackend(repository string) (linkedBackend, bool) {
+func (s *stackDeployer) linkedBackend(repository string) (linkedBackend, bool) {
 	for _, b := range s.linkedBackends {
 		if b.backendDir == repository {
 			return b, true
@@ -356,7 +396,7 @@ func (s *qaStage) linkedBackend(repository string) (linkedBackend, bool) {
 
 // stackBackends is every backend of a stack-path round in work-dir order: the
 // ones it deploys and the ones the gate left out (droppedBackends).
-func (s *qaStage) stackBackends() []string {
+func (s *stackDeployer) stackBackends() []string {
 	if len(s.droppedBackends) == 0 {
 		return s.backends
 	}
@@ -385,13 +425,19 @@ func (r *qaStackRound) fail(p *qaStackPreview, kind string, err error) {
 
 // deploy reserves the linked sites' addresses, then deploys the backends, then
 // the sites, and then waits for the backends' pages probes. Only a user stop is
-// an error.
+// an error — and, for an all-or-nothing round, a failed backend preview, which
+// leaves every site undeployed (the reservations stay, for the next deploy).
 func (r *qaStackRound) deploy() error {
 	if err := r.reserveSites(); err != nil {
 		return err
 	}
 	if err := r.deployBackends(); err != nil {
 		return err
+	}
+	if r.allOrNothing {
+		if b := r.firstFailedBackend(); b != nil {
+			return stackBackendFailedError{repository: r.stage.entryName(b.repository), reason: b.err}
+		}
 	}
 	if err := r.deploySites(); err != nil {
 		return err
@@ -484,6 +530,18 @@ func (r *qaStackRound) deployBackends() error {
 	return nil
 }
 
+// firstFailedBackend is the first backend preview, in deploy order, that
+// couldn't be planned or deployed, or nil; a backend the gate left out isn't
+// one.
+func (r *qaStackRound) firstFailedBackend() *qaStackPreview {
+	for _, backend := range r.backends {
+		if backend.err != "" && !backend.leftOut {
+			return backend
+		}
+	}
+	return nil
+}
+
 // startProbe starts finding out, in the background while the round deploys
 // on, whether the deployed backend serves pages.
 func (r *qaStackRound) startProbe(backend *qaStackPreview) {
@@ -563,7 +621,7 @@ func (r *qaStackRound) wiringOutputs() []qaWiringOutput {
 // entryName is the Task's repository entry name of the work-dir name dir
 // ("<idx>-<name>"), as qaMergeResultOutput.Repository names it — a companion's
 // repository name for a companion's name; dir itself when no entry has it.
-func (s *qaStage) entryName(dir string) string {
+func (s *stackDeployer) entryName(dir string) string {
 	if name, ok := s.taskEntryName(dir); ok {
 		return name
 	}
@@ -575,7 +633,7 @@ func (s *qaStage) entryName(dir string) string {
 
 // taskEntryName is the full name of the Task repository checked out at dir
 // ("<idx>-<name>"); ok is false for a directory that is none of them.
-func (s *qaStage) taskEntryName(dir string) (string, bool) {
+func (s *stackDeployer) taskEntryName(dir string) (string, bool) {
 	for i, e := range s.ctx.Entries {
 		if fmt.Sprintf("%d-%s", i, e.Name) == dir {
 			return e.Name, true

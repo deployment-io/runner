@@ -8,8 +8,8 @@ import (
 	"github.com/deployment-io/deployment-runner-kit/jobs"
 )
 
-// A production watch Job and a dependency bump Job belong to a Task but
-// aren't its Step, so they never call MarkStepDone (the Task's working
+// A production watch Job, a dependency bump Job and a Rebuild preview Job
+// belong to a Task but aren't its Step, so they never call MarkStepDone (the Task's working
 // directory may be in use by a Step); every other job is unchanged.
 func TestIsNonStepTaskJob(t *testing.T) {
 	cases := []struct {
@@ -19,6 +19,7 @@ func TestIsNonStepTaskJob(t *testing.T) {
 	}{
 		{"production watch", []commands_enums.Type{commands_enums.RunProductionWatch}, true},
 		{"dependency bump", []commands_enums.Type{commands_enums.RunDependencyBump}, true},
+		{"rebuild preview", []commands_enums.Type{commands_enums.RebuildTaskPreview}, true},
 		{"task step", taskStepCommands, false},
 		{"agent step alone", []commands_enums.Type{commands_enums.RunAgentStep}, false},
 		{"session", []commands_enums.Type{commands_enums.CheckoutRepo, commands_enums.RunAssistantSession}, false},
@@ -47,6 +48,7 @@ func TestNeedsMarkStepDone(t *testing.T) {
 		{"task step", task, taskStepCommands, true},
 		{"dependency bump", task, []commands_enums.Type{commands_enums.RunDependencyBump}, false},
 		{"production watch", task, []commands_enums.Type{commands_enums.RunProductionWatch}, false},
+		{"rebuild preview", task, []commands_enums.Type{commands_enums.RebuildTaskPreview}, false},
 		{"session", session, []commands_enums.Type{commands_enums.CheckoutRepo, commands_enums.RunAssistantSession}, false},
 		{"deployment", map[string]interface{}{}, []commands_enums.Type{commands_enums.CheckoutRepo}, false},
 	}

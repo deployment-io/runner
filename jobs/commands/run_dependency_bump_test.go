@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -113,7 +114,11 @@ func (f *fakeEcosystem) Allowed(path string) bool {
 func (f *fakeEcosystem) LinkNeeds(string) string { return "" }
 
 func (f *fakeEcosystem) Link(string, []dependencies.Link) (dependencies.Commands, error) {
-	return dependencies.Commands{}, errors.New("the fake ecosystem doesn't link")
+	return dependencies.Commands{Image: "fake:1", Commands: [][]string{{"fake-link"}}, Summary: "fake-link"}, nil
+}
+
+func (f *fakeEcosystem) Fill(_ string, _ []dependencies.Link, private []string) (dependencies.Commands, error) {
+	return dependencies.Commands{Image: "fake:1", Commands: [][]string{{"fake-fill"}}, Env: []string{"FAKE_PRIVATE=" + strings.Join(private, ",")}, Summary: "fake-fill"}, nil
 }
 
 // --- a fake docker ---------------------------------------------------------------
@@ -1262,13 +1267,21 @@ func TestDependencyBumpInputsThatDontParse(t *testing.T) {
 	}
 }
 
-func TestGetReturnsRunDependencyBump(t *testing.T) {
-	cmd, err := Get(commands_enums.RunDependencyBump)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := cmd.(*RunDependencyBump); !ok {
-		t.Errorf("Get = %T", cmd)
+func TestGetReturnsNonStepTaskCommands(t *testing.T) {
+	for _, c := range []struct {
+		command commands_enums.Type
+		want    jobs.Command
+	}{
+		{commands_enums.RunDependencyBump, &RunDependencyBump{}},
+		{commands_enums.RebuildTaskPreview, &RebuildTaskPreview{}},
+	} {
+		cmd, err := Get(c.command)
+		if err != nil {
+			t.Fatalf("%s: %v", c.command, err)
+		}
+		if reflect.TypeOf(cmd) != reflect.TypeOf(c.want) {
+			t.Errorf("Get(%s) = %T, want %T", c.command, cmd, c.want)
+		}
 	}
 }
 

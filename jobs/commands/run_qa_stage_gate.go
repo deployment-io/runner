@@ -67,9 +67,8 @@ func (s *qaStage) gate() qaGate {
 			candidates = append(candidates, repo.Dir)
 		}
 	}
-	buildable, lookupErr := s.buildableRepositories(candidates)
-	backends := s.backendRepositories(candidates)
-	backends, dropped, linked := s.dropBackendsUsingChangedRepositories(backends, changed, stack)
+	c := s.classify(candidates, changed, stack)
+	buildable, lookupErr, backends, dropped, linked := c.sites, c.lookupErr, c.backends, c.dropped, c.linked
 	if len(buildable) == 0 && len(backends) == 0 {
 		if lookupErr != "" {
 			return qaGate{status: tasks.QAStatusCouldNotRun, reason: lookupErr}
@@ -90,6 +89,34 @@ func (s *qaStage) gate() qaGate {
 		g.status, g.reason = tasks.QAStatusCouldNotRun, s.qaFailure
 	}
 	return g
+}
+
+// stackClassification is which of a stack's repositories get a preview: sites
+// have a site preview and backends a backend preview; lookupErr is
+// buildableRepositories'. dropped and linked are
+// dropBackendsUsingChangedRepositories'.
+type stackClassification struct {
+	sites, backends []string
+	lookupErr       string
+	dropped         []droppedBackend
+	linked          []linkedBackend
+}
+
+// classify sorts candidates into the repositories with a site preview and those
+// with a backend preview, then sorts out the backends that use a library of a
+// changed repository (dropBackendsUsingChangedRepositories). On the stack path
+// every repository of the Task is a candidate; off it, only the changed ones,
+// and a backend is kept only when the agentbox reads QA_BACKENDS (the stack
+// path's agentbox always does).
+func (s *stackDeployer) classify(candidates, changed []string, stack bool) stackClassification {
+	var c stackClassification
+	c.sites, c.lookupErr = s.buildableRepositories(candidates)
+	backends := s.backendRepositories(candidates)
+	if !stack {
+		backends = s.backendsTheAgentboxReads(backends)
+	}
+	c.backends, c.dropped, c.linked = s.dropBackendsUsingChangedRepositories(backends, changed, stack)
+	return c
 }
 
 // stackPath reports whether the agentbox image reads QA_PREVIEWS, so the runner
@@ -183,7 +210,7 @@ func (s *qaStage) treeMatchesBase(dir, base string) (bool, error) {
 // is left out and logged; the first such error is returned so a gate that left
 // out EVERY repository for that reason says it could not run rather than that
 // there was nothing to check.
-func (s *qaStage) buildableRepositories(changed []string) ([]string, string) {
+func (s *stackDeployer) buildableRepositories(changed []string) ([]string, string) {
 	check := s.checkPreview
 	if check == nil {
 		deps := buildStaticSitePreviewDeps(s.ctx, s.parameters, s.workDirHost, s.logsWriter)
@@ -198,7 +225,7 @@ func (s *qaStage) buildableRepositories(changed []string) ([]string, string) {
 		result := check(dir)
 		switch {
 		case result.LookupErr != nil:
-			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: leaving %s out — %s\n", dir, result.LookupErr))
+			io.WriteString(s.logsWriter, fmt.Sprintf("%s: leaving %s out — %s\n", s.logPrefix("QA stage"), dir, result.LookupErr))
 			lookupErrs++
 			if firstLookupErr == "" {
 				firstLookupErr = result.LookupErr.Error()
@@ -206,7 +233,7 @@ func (s *qaStage) buildableRepositories(changed []string) ([]string, string) {
 		case result.OK:
 			buildable = append(buildable, dir)
 		default:
-			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: %s has no static-site preview (%s)\n", dir, result.Reason))
+			io.WriteString(s.logsWriter, fmt.Sprintf("%s: %s has no static-site preview (%s)\n", s.logPrefix("QA stage"), dir, result.Reason))
 		}
 	}
 	if lookupErrs < len(changed) {
@@ -219,9 +246,7 @@ func (s *qaStage) buildableRepositories(changed []string) ([]string, string) {
 // preview — deploy_web_service_preview's own decision without root_directory
 // (one managed web service built from a Dockerfile in the runner's region),
 // made without deploying anything. A refused plan is logged with its reason.
-// With an agentbox image that predates backend QA, every backend is left out
-// (logged) and QA proceeds with the static sites alone, as before.
-func (s *qaStage) backendRepositories(changed []string) []string {
+func (s *stackDeployer) backendRepositories(changed []string) []string {
 	check := s.checkBackend
 	if check == nil {
 		deps := buildWebServicePreviewDeps(s.ctx, s.parameters, s.workDirHost, s.logsWriter, nil)
@@ -232,11 +257,18 @@ func (s *qaStage) backendRepositories(changed []string) []string {
 	var backends []string
 	for _, dir := range changed {
 		if err := check(dir); err != nil {
-			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: %s has no backend preview (%s)\n", dir, err))
+			io.WriteString(s.logsWriter, fmt.Sprintf("%s: %s has no backend preview (%s)\n", s.logPrefix("QA stage"), dir, err))
 			continue
 		}
 		backends = append(backends, dir)
 	}
+	return backends
+}
+
+// backendsTheAgentboxReads is backends when the agentbox image reads
+// QA_BACKENDS; with an image that predates backend QA, every backend is left
+// out (logged) and QA proceeds with the static sites alone, as before.
+func (s *stackDeployer) backendsTheAgentboxReads(backends []string) []string {
 	if len(backends) == 0 {
 		return nil
 	}
@@ -281,7 +313,7 @@ func (d droppedBackend) skippedReason() string {
 // out. An unchanged repository's released version is what the build uses
 // anyway, so depending on one is fine. It returns, in work-dir order, the
 // backends kept, those left out and the linked ones among the kept.
-func (s *qaStage) dropBackendsUsingChangedRepositories(backends, changed []string, stack bool) ([]string, []droppedBackend, []linkedBackend) {
+func (s *stackDeployer) dropBackendsUsingChangedRepositories(backends, changed []string, stack bool) ([]string, []droppedBackend, []linkedBackend) {
 	var kept []string
 	var dropped []droppedBackend
 	var linked []linkedBackend
@@ -298,12 +330,12 @@ func (s *qaStage) dropBackendsUsingChangedRepositories(backends, changed []strin
 			continue
 		}
 		if why := ecosystem.LinkNeeds(filepath.Join(s.workDirHost, dir)); why != "" {
-			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: leaving %s's backend preview out — it uses %s from %s, which this Task also changes, and QA builds it against this Task's change only when %s\n", dir, first.description, first.dir, why))
+			io.WriteString(s.logsWriter, fmt.Sprintf("%s: leaving %s's backend preview out — it uses %s from %s, which this Task also changes, and QA builds it against this Task's change only when %s\n", s.logPrefix("QA stage"), dir, first.description, first.dir, why))
 			dropped = append(dropped, droppedBackend{backendDir: dir, dependencyDir: first.dir, description: first.description, why: why})
 			continue
 		}
 		for _, d := range deps {
-			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: %s uses %s from %s, which this Task also changes — its preview builds against this Task's change\n", dir, d.description, d.dir))
+			io.WriteString(s.logsWriter, fmt.Sprintf("%s: %s uses %s from %s, which this Task also changes — its preview builds against this Task's change\n", s.logPrefix("QA stage"), dir, d.description, d.dir))
 		}
 		kept = append(kept, dir)
 		linked = append(linked, linkedBackend{backendDir: dir, ecosystem: ecosystem, dependencies: deps})

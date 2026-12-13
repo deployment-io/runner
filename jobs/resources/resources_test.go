@@ -243,6 +243,20 @@ func TestJobMemoryBytes(t *testing.T) {
 		t.Errorf("dependency bump = %d, want the static-site build cap %d", got, staticMem)
 	}
 
+	// A Rebuild preview Job builds images and static sites one after another:
+	// it reserves the larger of the two builds' memory, whichever that is.
+	for _, c := range []struct{ image, static string }{{"6442450944", "3221225472"}, {"3221225472", "6442450944"}} {
+		t.Setenv(imageBuildMemoryBytesEnvVar, c.image)
+		t.Setenv(buildMemoryBytesEnvVar, c.static)
+		imageMem, _ := LimitsForImageBuild()
+		buildMem, _ := LimitsForStaticSiteBuild()
+		if got := JobMemoryBytes([]commands_enums.Type{commands_enums.RebuildTaskPreview}); got != max(imageMem, buildMem) {
+			t.Errorf("rebuild preview (image %d, static site %d) = %d, want the larger", imageMem, buildMem, got)
+		}
+	}
+	t.Setenv(imageBuildMemoryBytesEnvVar, "")
+	t.Setenv(buildMemoryBytesEnvVar, "")
+
 	// A session is sized for analysis, not a build, so it must ask for
 	// materially less than a Step — otherwise one interactive session
 	// reserves the whole host for hours and blocks every deploy.

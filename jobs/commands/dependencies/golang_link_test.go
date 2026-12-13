@@ -392,3 +392,23 @@ func readTestFile(t *testing.T, path string) string {
 	}
 	return string(data)
 }
+
+// Fill runs Link's commands online, private modules from the mirrors, into the
+// cache Link then reads offline.
+func TestGoFill(t *testing.T) {
+	repo := fixtureRepo(t, map[string]string{"go.mod": appGoMod})
+	links := []Link{{Name: "github.com/acme/kit", Dir: ".deployment-io/replace/0"}}
+	got, err := goEcosystem{}.Fill(repo, links, []string{"github.com/acme"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := goEcosystem{}.Link(repo, links)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := link
+	want.Env = []string{"GOWORK=off", "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local", "GOPRIVATE=github.com/acme", "GOMODCACHE=/cache/gomod", "GOCACHE=/tmp/go-build", "GOTMPDIR=/tmp"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Fill = %#v\nwant %#v", got, want)
+	}
+}

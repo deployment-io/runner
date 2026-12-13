@@ -366,6 +366,12 @@ func JobMemoryBytes(commandEnums []commands_enums.Type) int64 {
 		case commands_enums.BuildDockerImage:
 			bytes, _ := LimitsForImageBuild()
 			consider(bytes)
+		case commands_enums.RebuildTaskPreview:
+			// A rebuild builds the Task's backend images and static sites,
+			// one after another.
+			imageBytes, _ := LimitsForImageBuild()
+			siteBytes, _ := LimitsForStaticSiteBuild()
+			consider(max(imageBytes, siteBytes))
 		}
 	}
 	return peak

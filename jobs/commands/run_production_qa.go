@@ -148,11 +148,13 @@ func (rp *RunProductionQA) agentRound(parameters map[string]interface{}, logsWri
 	health, _ := rp.healthChecks(targets, logsWriter)
 	browserTargets := productionQABrowserTargets(targets)
 	stage := &qaStage{
-		parameters:   parameters,
-		workDirHost:  workDirHost,
-		logsWriter:   logsWriter,
-		qaParams:     qaParams,
-		repositories: productionQARepositories(browserTargets),
+		stackDeployer: stackDeployer{
+			parameters:   parameters,
+			workDirHost:  workDirHost,
+			logsWriter:   logsWriter,
+			repositories: productionQARepositories(browserTargets),
+		},
+		qaParams: qaParams,
 	}
 	io.WriteString(logsWriter, fmt.Sprintf("Production QA: checking the acceptance criteria on %s\n", strings.Join(productionQAURLs(browserTargets), ", ")))
 	run := rp.runQA(stage, browserTargets)

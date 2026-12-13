@@ -613,14 +613,16 @@ func backendTestStage(t *testing.T, logs io.Writer, f fakeBackendDeploy) *qaStag
 	parameters := map[string]interface{}{}
 	jobs.SetParameterValue(parameters, parameters_enums.JobID, "job-preview")
 	return &qaStage{
-		ctx:          commandUtils.TaskJobContext{OrganizationID: "org-1", TaskID: "task-1", Entries: []tasks.RepositoryEntry{{Name: "acme/api"}}},
-		parameters:   parameters,
-		logsWriter:   logs,
-		backends:     []string{"0-acme/api"},
-		repositories: []string{"0-acme/web"},
-		eventRound:   1,
-		webPreviewDeps: func(*agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
-			return &agenttools.DeployWebServicePreviewDeps{LogsWriter: logs, Deploy: f.deploy}
+		stackDeployer: stackDeployer{
+			ctx:          commandUtils.TaskJobContext{OrganizationID: "org-1", TaskID: "task-1", Entries: []tasks.RepositoryEntry{{Name: "acme/api"}}},
+			parameters:   parameters,
+			logsWriter:   logs,
+			backends:     []string{"0-acme/api"},
+			repositories: []string{"0-acme/web"},
+			eventRound:   1,
+			webPreviewDeps: func(*agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+				return &agenttools.DeployWebServicePreviewDeps{LogsWriter: logs, Deploy: f.deploy}
+			},
 		},
 		deployBackend: func(ctx context.Context, deps agenttools.DeployWebServicePreviewDeps, _ string) (agenttools.WebServicePreviewDeployed, error) {
 			return f.run(ctx, deps)
@@ -897,7 +899,7 @@ func TestObserveSiteDeploysHearsABuildTheAgentNeverCameBackFor(t *testing.T) {
 
 // Only a Task repository's directory names a preview.
 func TestTaskEntryName(t *testing.T) {
-	s := &qaStage{ctx: commandUtils.TaskJobContext{Entries: []tasks.RepositoryEntry{{Name: "acme/web"}, {Name: "acme/api"}}}}
+	s := &qaStage{stackDeployer: stackDeployer{ctx: commandUtils.TaskJobContext{Entries: []tasks.RepositoryEntry{{Name: "acme/web"}, {Name: "acme/api"}}}}}
 	if name, ok := s.taskEntryName("1-acme/api"); !ok || name != "acme/api" {
 		t.Errorf("1-acme/api = %q, %v", name, ok)
 	}

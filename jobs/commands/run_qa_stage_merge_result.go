@@ -600,7 +600,7 @@ func shortCommit(sha string) string {
 // only 5 minutes left, and a round's previews take longer than that, so a
 // token cached at the first repository's fetch can have expired by a later
 // one's.
-func (s *qaStage) newQAMergeResults() *qaMergeResults {
+func (s *stackDeployer) newQAMergeResults() *qaMergeResults {
 	fetchSource := s.mergeFetchSource
 	if fetchSource == nil {
 		// One lookup at a time keeps a round's lookups from running at once;

@@ -116,14 +116,16 @@ func isTaskStepJob(parameters map[string]interface{}, commandEnums []commands_en
 }
 
 // isNonStepTaskJob reports whether a job belongs to a Task but isn't its
-// Step: a production watch Job or a dependency bump Job. These Jobs have their
+// Step: a production watch Job, a dependency bump Job or a rebuild of the
+// Task's preview (RebuildTaskPreview). These Jobs have their
 // own queue key and their own working directory, and can run while a Step of
 // the same Task uses /tmp/<org>/<task> on this runner, so MarkStepDone — which
 // removes /tmp/<org>/<task> and the Step's cache volume — is never called for
 // them.
 func isNonStepTaskJob(commandEnums []commands_enums.Type) bool {
 	return slices.Contains(commandEnums, commands_enums.RunProductionWatch) ||
-		slices.Contains(commandEnums, commands_enums.RunDependencyBump)
+		slices.Contains(commandEnums, commands_enums.RunDependencyBump) ||
+		slices.Contains(commandEnums, commands_enums.RebuildTaskPreview)
 }
 
 // needsMarkStepDone reports whether a job's end cleans up its Task Step's

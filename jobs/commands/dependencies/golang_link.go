@@ -1,6 +1,9 @@
 package dependencies
 
-import "path/filepath"
+import (
+	"path/filepath"
+	"strings"
+)
 
 // LinkNeeds: repoDir vendors its dependencies, since the image builds with
 // -mod=vendor and Link re-vendors, and its go.mod's Go version is plain, since
@@ -73,4 +76,25 @@ func (goEcosystem) Link(repoDir string, links []Link) (Commands, error) {
 		},
 		Summary: "go list, go mod vendor",
 	}, nil
+}
+
+// Fill is Link's commands with network, as Bump runs: public modules from the
+// default proxy and checksum database, private ones, by git, from the
+// mirrors, all into /cache/gomod, which is then everything Link needs
+// offline.
+func (g goEcosystem) Fill(repoDir string, links []Link, private []string) (Commands, error) {
+	commands, err := g.Link(repoDir, links)
+	if err != nil {
+		return Commands{}, err
+	}
+	commands.Env = []string{
+		"GOWORK=off",
+		"GOFLAGS=-mod=mod",
+		"GOTOOLCHAIN=local",
+		"GOPRIVATE=" + strings.Join(private, ","),
+		"GOMODCACHE=/cache/gomod",
+		"GOCACHE=/tmp/go-build",
+		"GOTMPDIR=/tmp",
+	}
+	return commands, nil
 }
