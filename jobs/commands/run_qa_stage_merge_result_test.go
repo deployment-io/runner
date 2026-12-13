@@ -461,7 +461,7 @@ func TestTheRoundRecordsItsMergeResults(t *testing.T) {
 func newQAStageForMergeResults(t *testing.T) (*qaStage, map[string]interface{}) {
 	t.Helper()
 	parameters := map[string]interface{}{}
-	stage := &qaStage{parameters: parameters, logsWriter: &lockedBuffer{}, out: &qaOutput{}}
+	stage := &qaStage{stackDeployer: stackDeployer{parameters: parameters, logsWriter: &lockedBuffer{}}, out: &qaOutput{}}
 	return stage, parameters
 }
 

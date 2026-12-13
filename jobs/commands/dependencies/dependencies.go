@@ -52,6 +52,13 @@ type Ecosystem interface {
 	// can look inside it; those files are untrusted, as a manifest's are: it
 	// reads them with ReadBoundedRegularFile and never follows a symlink.
 	Link(repoDir string, links []Link) (Commands, error)
+	// Fill is what runs in repoDir (mounted at /src) before Link, with
+	// network but no credentials and an empty dependency cache read-write at
+	// /cache, so that Link then works offline from that cache: for a build
+	// with no Step dependency cache (a Rebuild preview). private are the
+	// module-name prefixes served from the mirrors. It may change repoDir as
+	// Link would.
+	Fill(repoDir string, links []Link, private []string) (Commands, error)
 }
 
 // Link is a local copy of a library to build with. Name is what the dependent

@@ -67,15 +67,7 @@ const (
 // prompt, the org's https URLs read from the mirrors, and any owner's
 // repository trusted.
 func (b *dependencyBump) bumpGitEnv() []string {
-	return []string{
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_CONFIG_COUNT=2",
-		"GIT_CONFIG_KEY_0=url.file://" + dependencyBumpMirrorsMount + "/.insteadOf",
-		"GIT_CONFIG_VALUE_0=https://" + b.scope.prefix() + "/",
-		"GIT_CONFIG_KEY_1=safe.directory",
-		"GIT_CONFIG_VALUE_1=*",
-	}
+	return b.scope.gitEnv(dependencyBumpMirrorsMount)
 }
 
 // verifyGitEnv is the verify container's: no system config, no prompt, and

@@ -534,6 +534,10 @@ func TestQAStackBackendFailed(t *testing.T) {
 	if len(f.siteVars["0-web"]) != 0 {
 		t.Errorf("the site was wired to a failed backend: %v", f.siteVars["0-web"])
 	}
+	// A QA round isn't all-or-nothing: its site deploys after the failed backend.
+	if strings.Join(f.events, ",") != "plan site 0-web,plan backend 1-api,wiring,reserve 0-web,deploy backend 1-api,deploy site 0-web,spawn" {
+		t.Errorf("events = %v", f.events)
+	}
 	got := envMap((*specs)[0].env)["QA_PREVIEWS"]
 	const want = `[{"repository":"0-web","kind":"site","url":"https://s-0-web.cloudfront.net","unconnected_backends":["1-api"]},` +
 		`{"repository":"1-api","kind":"backend","error":"The backend preview's deploy failed: the image build failed"}]`

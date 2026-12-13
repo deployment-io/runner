@@ -662,6 +662,10 @@ func (e *linkTestEcosystem) Link(dir string, links []dependencies.Link) (depende
 	return dependencies.Commands{Image: "node:22-bookworm", Commands: [][]string{{"npm", "install", "--offline"}}, Env: []string{"NPM_CONFIG_CACHE=/cache/npm"}, Summary: "npm install"}, nil
 }
 
+func (e *linkTestEcosystem) Fill(dir string, links []dependencies.Link, private []string) (dependencies.Commands, error) {
+	return dependencies.Commands{Image: "node:22-bookworm", Commands: [][]string{{"npm", "install"}}, Env: []string{"NPM_CONFIG_CACHE=/cache/npm", "PRIVATE=" + strings.Join(private, ",")}, Summary: "npm install"}, nil
+}
+
 // registerLinkTestEcosystem registers a linkTestEcosystem beside Go until the
 // test ends.
 func registerLinkTestEcosystem(t *testing.T) *linkTestEcosystem {

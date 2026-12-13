@@ -73,6 +73,9 @@ const (
 	// PurposeDependencyBump is a dependency bump Job's containers and its
 	// cache volume.
 	PurposeDependencyBump = "dependency-bump"
+	// PurposeRebuildPreview is a Rebuild preview Job's dependency cache volume
+	// and the containers that fill it.
+	PurposeRebuildPreview = "rebuild-preview"
 )
 
 // Labels returns the label set stamped on a Docker object the runner

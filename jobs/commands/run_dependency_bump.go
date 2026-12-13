@@ -239,9 +239,8 @@ type dependencyBumpAttempt struct {
 	prOpen bool
 	before map[string]dependencies.Manifest
 	// ran are the ecosystems whose bump container ran.
-	ran       []dependencies.Ecosystem
-	mirrors   map[string]*bumpMirror
-	mirrorOrd []string
+	ran     []dependencies.Ecosystem
+	mirrors *moduleMirrors
 	// sources is each target's library mirror, as fetchMirrors fetched it.
 	sources map[*bumpTarget]*bumpMirror
 	// skipped are the targets skipContained left alone: their pins must
@@ -296,7 +295,7 @@ func (b *dependencyBump) run() {
 			b.failOpen(fmt.Sprintf("couldn't make the work directory: %s", err))
 			return
 		}
-		b.attemptState = dependencyBumpAttempt{before: map[string]dependencies.Manifest{}, mirrors: map[string]*bumpMirror{}}
+		b.attemptState = dependencyBumpAttempt{before: map[string]dependencies.Manifest{}, mirrors: b.newMirrors()}
 		if !b.attempt() {
 			return
 		}

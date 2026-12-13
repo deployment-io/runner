@@ -364,7 +364,7 @@ func (b *dependencyBump) runStartUp() error {
 		b.failOpen(fmt.Sprintf("couldn't make the work directory: %s", err))
 		return nil
 	}
-	b.attemptState = dependencyBumpAttempt{before: map[string]dependencies.Manifest{}, mirrors: map[string]*bumpMirror{}}
+	b.attemptState = dependencyBumpAttempt{before: map[string]dependencies.Manifest{}, mirrors: b.newMirrors()}
 	steps := []func() bool{b.cloneStepCheckout, b.readBefore, b.fetchMirrors, b.resolveDuplicates, b.skipContained, b.runBumps, b.checkChanges, b.readAfter, b.checkSkipped, b.runVerify}
 	for _, step := range steps {
 		if !step() || !b.anyOpen() {

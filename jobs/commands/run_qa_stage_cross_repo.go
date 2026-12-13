@@ -70,7 +70,7 @@ func (b linkedBackend) dependencyNames() string {
 // overrides it. A repository isn't its own dependency, and one that isn't in
 // the ecosystem is skipped. A manifest that can't be read is logged and never
 // counts as a dependency.
-func (s *qaStage) detectCrossRepo(backendDir string, changed []string) (dependencies.Ecosystem, []crossRepoDependency) {
+func (s *stackDeployer) detectCrossRepo(backendDir string, changed []string) (dependencies.Ecosystem, []crossRepoDependency) {
 	for _, e := range dependencies.Registered() {
 		backend, ok := s.readCrossRepoManifest(e, backendDir)
 		if !ok {
@@ -117,10 +117,10 @@ func (s *qaStage) detectCrossRepo(backendDir string, changed []string) (dependen
 
 // readCrossRepoManifest reads dir's manifest in e at its root; ok is false
 // when dir isn't in e or its manifest can't be read (logged).
-func (s *qaStage) readCrossRepoManifest(e dependencies.Ecosystem, dir string) (dependencies.Manifest, bool) {
+func (s *stackDeployer) readCrossRepoManifest(e dependencies.Ecosystem, dir string) (dependencies.Manifest, bool) {
 	m, ok, err := e.ReadManifest(filepath.Join(s.workDirHost, dir))
 	if err != nil {
-		io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: %s: %s — not checking it for libraries this Task changes\n", dir, err))
+		io.WriteString(s.logsWriter, fmt.Sprintf("%s: %s: %s — not checking it for libraries this Task changes\n", s.logPrefix("QA stage"), dir, err))
 		return dependencies.Manifest{}, false
 	}
 	return m, ok
@@ -156,7 +156,7 @@ type crossRepoRound struct {
 
 // crossRepoPrepareBuild is b's PrepareBuild hook in the round labelled label
 // whose previews build from mergeResult.
-func (s *qaStage) crossRepoPrepareBuild(label string, b linkedBackend, mergeResult agenttools.MergeResultProvider) func(ctx context.Context, repository, buildDir, serviceDir string) error {
+func (s *stackDeployer) crossRepoPrepareBuild(label string, b linkedBackend, mergeResult agenttools.MergeResultProvider) func(ctx context.Context, repository, buildDir, serviceDir string) error {
 	round := crossRepoRound{label: label, backend: b, mergeResult: mergeResult}
 	return func(ctx context.Context, _, buildDir, serviceDir string) error {
 		return s.prepareCrossRepoBuild(ctx, round, buildDir, serviceDir)
@@ -167,9 +167,10 @@ func (s *qaStage) crossRepoPrepareBuild(label string, b linkedBackend, mergeResu
 // the planned service is at the repository root (every adapter reads the
 // manifest there), puts each dependency's build source at
 // crossRepoReplaceDir(k), asks the ecosystem what to run and runs it in a
-// container. Every failure is "couldn't build <B> against this Task's
+// container over the Step's dependency cache — in a Rebuild preview, over the
+// Job's own, filled first (jobModuleCache). Every failure is "couldn't build <B> against this Task's
 // <dependencies>: <reason>".
-func (s *qaStage) prepareCrossRepoBuild(ctx context.Context, round crossRepoRound, buildDir, serviceDir string) error {
+func (s *stackDeployer) prepareCrossRepoBuild(ctx context.Context, round crossRepoRound, buildDir, serviceDir string) error {
 	b := round.backend
 	fail := func(reason string) error {
 		return fmt.Errorf("couldn't build %s against this Task's %s: %s", b.backendDir, b.dependencyNames(), reason)
@@ -177,13 +178,16 @@ func (s *qaStage) prepareCrossRepoBuild(ctx context.Context, round crossRepoRoun
 	if filepath.Clean(buildDir) != filepath.Clean(serviceDir) {
 		return fail("its service's root directory isn't the repository root")
 	}
-	exists := s.cacheExists
-	if exists == nil {
-		exists = cacheVolumeExists
-	}
-	volume := cacheVolumeName(s.ctx)
-	if !exists(volume) {
-		return fail("the Step's dependency cache is gone")
+	var volume string
+	if s.jobCache == nil {
+		exists := s.cacheExists
+		if exists == nil {
+			exists = cacheVolumeExists
+		}
+		volume = cacheVolumeName(s.ctx)
+		if !exists(volume) {
+			return fail("the Step's dependency cache is gone")
+		}
 	}
 	var links []dependencies.Link
 	described := make([]string, 0, len(b.dependencies))
@@ -196,6 +200,13 @@ func (s *qaStage) prepareCrossRepoBuild(ctx context.Context, round crossRepoRoun
 		}
 		described = append(described, fmt.Sprintf("%s (%s)", d.dir, strings.Join(d.names, ", ")))
 	}
+	if s.jobCache != nil {
+		v, err := s.jobCache.fill(ctx, jobCacheFill{label: round.label, docker: s.crossRepoContainers(), backend: b, workDirHost: s.workDirHost, buildDir: buildDir, links: links})
+		if err != nil {
+			return fail(err.Error())
+		}
+		volume = v
+	}
 	commands, err := b.ecosystem.Link(buildDir, links)
 	if err != nil {
 		return fail(err.Error())
@@ -204,11 +215,7 @@ func (s *qaStage) prepareCrossRepoBuild(ctx context.Context, round crossRepoRoun
 	tail := &tailWriter{max: crossRepoOutputMax}
 	out := io.MultiWriter(&buildLogWriter{w: s.logsWriter}, tail)
 	spec := crossRepoContainerSpec{commands: commands, buildDir: buildDir, cacheVolume: volume}
-	docker := s.crossRepoDocker
-	if docker == nil {
-		docker = defaultCrossRepoDocker()
-	}
-	if err := docker.run(ctx, spec, out); err != nil {
+	if err := s.crossRepoContainers().run(ctx, spec, out); err != nil {
 		reason := err.Error()
 		if lines := lastLines(string(tail.buf), crossRepoOutputLines); lines != "" {
 			reason += "\n" + lines
@@ -218,11 +225,19 @@ func (s *qaStage) prepareCrossRepoBuild(ctx context.Context, round crossRepoRoun
 	return nil
 }
 
+// crossRepoContainers runs the cross-repo builds' containers.
+func (s *stackDeployer) crossRepoContainers() *crossRepoDocker {
+	if s.crossRepoDocker != nil {
+		return s.crossRepoDocker
+	}
+	return defaultCrossRepoDocker()
+}
+
 // placeCrossRepoSource makes dependency's build source as for a preview of it
 // (agenttools.PreviewBuildSource) and moves it, or copies it when it can't be
 // moved, to crossRepoReplaceDir(k) in buildDir. Its own directory is removed
 // in every case.
-func (s *qaStage) placeCrossRepoSource(ctx context.Context, mergeResult agenttools.MergeResultProvider, dependency, buildDir string, k int) error {
+func (s *stackDeployer) placeCrossRepoSource(ctx context.Context, mergeResult agenttools.MergeResultProvider, dependency, buildDir string, k int) error {
 	source := s.crossRepoSource
 	if source == nil {
 		source = agenttools.PreviewBuildSource
@@ -319,34 +334,56 @@ type crossRepoContainerSpec struct {
 	commands    dependencies.Commands
 	buildDir    string
 	cacheVolume string
+	// fill is a Rebuild preview's fill of its own cache (jobModuleCache):
+	// network on, the cache read-write, the mirrors (a host directory)
+	// read-only at crossRepoMirrorsMount, and env added to the commands'.
+	fill *crossRepoFill
+}
+
+// crossRepoFill is what a cache fill's container has more than a link's.
+type crossRepoFill struct {
+	mirrors string
+	env     []string
 }
 
 // crossRepoBuildMount is where the build copy is mounted in the container, and
 // the commands' working directory; crossRepoCacheMount the dependency cache's.
 const (
-	crossRepoBuildMount = "/src"
-	crossRepoCacheMount = "/cache"
+	crossRepoBuildMount   = "/src"
+	crossRepoCacheMount   = "/cache"
+	crossRepoMirrorsMount = "/mirrors"
 )
 
 // containerConfig is the container spec runs in: the commands' image and env, as
-// root in the build copy (read-write) with the Step's dependency cache
-// read-only, no network, and the static-site build container's limits,
-// cloud-metadata pins and reclaim labels.
+// root in the build copy (read-write) with the dependency cache read-only, no
+// network, and the static-site build container's limits, cloud-metadata pins
+// and reclaim labels. A fill's has network, the cache read-write, the mirrors
+// read-only, the fill's env too and the Rebuild preview's reclaim labels.
 func (spec crossRepoContainerSpec) containerConfig() (*container.Config, *container.HostConfig) {
 	memoryBytes, nanoCPUs := resources.LimitsForStaticSiteBuild()
+	env := append([]string{}, spec.commands.Env...)
+	labels := reclaim.Labels(reclaim.PurposeStaticSiteBuild)
+	network := container.NetworkMode("none")
+	mounts := []mount.Mount{
+		{Type: mount.TypeBind, Source: spec.buildDir, Target: crossRepoBuildMount},
+		{Type: mount.TypeVolume, Source: spec.cacheVolume, Target: crossRepoCacheMount, ReadOnly: spec.fill == nil},
+	}
+	if spec.fill != nil {
+		env = append(env, spec.fill.env...)
+		labels = reclaim.Labels(reclaim.PurposeRebuildPreview)
+		network = "bridge"
+		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: spec.fill.mirrors, Target: crossRepoMirrorsMount, ReadOnly: true})
+	}
 	return &container.Config{
 		Image:      spec.commands.Image,
 		Cmd:        []string{"tail", "-f", "/dev/null"},
 		User:       "root",
 		WorkingDir: crossRepoBuildMount,
-		Env:        append([]string{}, spec.commands.Env...),
-		Labels:     reclaim.Labels(reclaim.PurposeStaticSiteBuild),
+		Env:        env,
+		Labels:     labels,
 	}, &container.HostConfig{
-		NetworkMode: "none",
-		Mounts: []mount.Mount{
-			{Type: mount.TypeBind, Source: spec.buildDir, Target: crossRepoBuildMount},
-			{Type: mount.TypeVolume, Source: spec.cacheVolume, Target: crossRepoCacheMount, ReadOnly: true},
-		},
+		NetworkMode: network,
+		Mounts:      mounts,
 		Resources: container.Resources{
 			Memory:    memoryBytes,
 			NanoCPUs:  nanoCPUs,

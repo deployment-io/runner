@@ -66,17 +66,19 @@ func qaTestStage(t *testing.T, workDir string, bases []baseCommitOutput, logs io
 	}
 	jobs.SetParameterValue[string](parameters, parameters_enums.JobOutput, string(encoded))
 	return &qaStage{
-		ctx:          commandUtils.TaskJobContext{OrganizationID: "org-1", TaskID: "task-1"},
-		parameters:   parameters,
-		workDirHost:  workDir,
-		logsWriter:   logs,
-		deadline:     time.Now().Add(qaStageBudget),
-		checkPreview: func(string) agenttools.RunnerBuiltPreviewCheck { return agenttools.RunnerBuiltPreviewCheck{OK: true} },
-		checkBackend: func(dir string) error {
-			return fmt.Errorf("deployment.io doesn't deploy %s as a web service, so it has no backend preview.", dir)
+		stackDeployer: stackDeployer{
+			ctx:          commandUtils.TaskJobContext{OrganizationID: "org-1", TaskID: "task-1"},
+			parameters:   parameters,
+			workDirHost:  workDir,
+			logsWriter:   logs,
+			checkPreview: func(string) agenttools.RunnerBuiltPreviewCheck { return agenttools.RunnerBuiltPreviewCheck{OK: true} },
+			checkBackend: func(dir string) error {
+				return fmt.Errorf("deployment.io doesn't deploy %s as a web service, so it has no backend preview.", dir)
+			},
+			cacheExists: func(string) bool { return true },
 		},
-		cacheExists: func(string) bool { return true },
-		reviewer:    func(rs *reviewStage) { rs.copyTree = testCopyTree },
+		deadline: time.Now().Add(qaStageBudget),
+		reviewer: func(rs *reviewStage) { rs.copyTree = testCopyTree },
 		// Never touch the runner's Docker daemon from a test.
 		prefetchBrowser: func(context.Context, string, io.Writer) {},
 	}
@@ -793,7 +795,7 @@ func TestQALogSummary(t *testing.T) {
 // A QA run stopped at its timeout is couldnt_run, but the qa_result agentbox
 // wrote beside the failure keeps its criteria, findings and observations.
 func TestQARoundKeepsQAResultBesideAFailure(t *testing.T) {
-	stage := &qaStage{parameters: map[string]interface{}{}}
+	stage := &qaStage{stackDeployer: stackDeployer{parameters: map[string]interface{}{}}}
 	result := agentResult{QAResult: &qaResult{
 		Status:       tasks.QAStatusCouldNotRun,
 		Criteria:     []qaCriterion{{Criterion: "Sign up works", State: tasks.QACriterionFailed, Reason: "500"}},

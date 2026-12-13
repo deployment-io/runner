@@ -79,6 +79,8 @@ func Get(p commands_enums.Type) (jobs.Command, error) {
 		return &RunProductionWatch{}, nil
 	case commands_enums.RunDependencyBump:
 		return &RunDependencyBump{}, nil
+	case commands_enums.RebuildTaskPreview:
+		return &RebuildTaskPreview{}, nil
 	case commands_enums.RunAssistantSession:
 		return &RunAssistantSession{}, nil
 	case commands_enums.CommitAndPush:

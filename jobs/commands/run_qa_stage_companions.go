@@ -105,7 +105,7 @@ type qaPreviewNotDeployed struct {
 
 // stackRepositoriesArg is every Task repository as StackWiringV1 and
 // CompanionBackendsV1 take them.
-func (s *qaStage) stackRepositoriesArg() []task_previews.StackRepositoryV1 {
+func (s *stackDeployer) stackRepositoriesArg() []task_previews.StackRepositoryV1 {
 	repositories := make([]task_previews.StackRepositoryV1, 0, len(s.ctx.Entries))
 	for i, e := range s.ctx.Entries {
 		repositories = append(repositories, task_previews.StackRepositoryV1{Repository: fmt.Sprintf("%d-%s", i, e.Name), CloneURL: e.CloneURL})
@@ -116,7 +116,7 @@ func (s *qaStage) stackRepositoriesArg() []task_previews.StackRepositoryV1 {
 // lookupCompanions asks deployment-server, once per stage (in its first
 // stack-path round), for the companions of the round's planned sites. A failed
 // lookup leaves the stage with none, and isn't retried.
-func (s *qaStage) lookupCompanions(r *qaStackRound) {
+func (s *stackDeployer) lookupCompanions(r *qaStackRound) {
 	if s.companionsLooked {
 		return
 	}
@@ -133,12 +133,12 @@ func (s *qaStage) lookupCompanions(r *qaStackRound) {
 	}
 	reply, err := r.ops.companions(s.stackRepositoriesArg(), frontends, r.webDeps.Region)
 	if err != nil {
-		io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: couldn't look up the backends outside this Task that the site previews call: %s\n", err))
+		io.WriteString(s.logsWriter, fmt.Sprintf("%s: couldn't look up the backends outside this Task that the site previews call: %s\n", s.logPrefix("QA stage"), err))
 		return
 	}
 	for i, c := range reply.Companions {
 		if i >= task_previews.MaxCompanionBackends {
-			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: a Task deploys at most %d companion backends: no preview of %s (%s)\n", task_previews.MaxCompanionBackends, c.API, c.Repository.Name))
+			io.WriteString(s.logsWriter, fmt.Sprintf("%s: a Task deploys at most %d companion backends: no preview of %s (%s)\n", s.logPrefix("QA stage"), task_previews.MaxCompanionBackends, c.API, c.Repository.Name))
 			continue
 		}
 		s.companions = append(s.companions, &qaCompanion{name: qaCompanionName(i, c), backend: c})
@@ -150,12 +150,12 @@ func (s *qaStage) lookupCompanions(r *qaStackRound) {
 			for _, v := range l.APIURLVariables {
 				names = append(names, v.Name)
 			}
-			io.WriteString(s.logsWriter, fmt.Sprintf("QA stage: %s calls %s (%s) through %s — deploying an unchanged preview of it from %s\n",
+			io.WriteString(s.logsWriter, fmt.Sprintf("%s: %s calls %s (%s) through %s — deploying an unchanged preview of it from %s\n", s.logPrefix("QA stage"),
 				l.FrontendRepository, c.backend.API, c.backend.Repository.Name, strings.Join(names, ", "), c.backend.Repository.BaseBranch))
 		}
 	}
 	for _, n := range s.companionsNotDeployed {
-		line := fmt.Sprintf("QA stage: %s's %s has no backend preview: %s", n.FrontendRepository, n.Variable, n.Reason)
+		line := fmt.Sprintf("%s: %s's %s has no backend preview: %s", s.logPrefix("QA stage"), n.FrontendRepository, n.Variable, n.Reason)
 		if n.API != "" {
 			line += fmt.Sprintf(" (%s)", n.API)
 		}
@@ -164,7 +164,7 @@ func (s *qaStage) lookupCompanions(r *qaStackRound) {
 }
 
 // companionByName is the stage's companion named name, or nil.
-func (s *qaStage) companionByName(name string) *qaCompanion {
+func (s *stackDeployer) companionByName(name string) *qaCompanion {
 	for _, c := range s.companions {
 		if c.name == name {
 			return c
@@ -247,7 +247,7 @@ func companionLinks(p *qaStackPreview) []task_previews.StackLinkV1 {
 
 // companionSource fetches c's source the first time a round needs it, and
 // returns why it can't be built (the same in every round), or nil.
-func (s *qaStage) companionSource(ctx context.Context, c *qaCompanion) error {
+func (s *stackDeployer) companionSource(ctx context.Context, c *qaCompanion) error {
 	if c.fetched {
 		return c.sourceErr
 	}
@@ -265,17 +265,17 @@ func (s *qaStage) companionSource(ctx context.Context, c *qaCompanion) error {
 			err = fmt.Errorf("timed out after %s", timeout)
 		}
 		c.sourceErr = err
-		io.WriteString(s.logsWriter, fmt.Sprintf("QA: the preview of %s can't be built: %s\n", c.backend.API, err))
+		io.WriteString(s.logsWriter, fmt.Sprintf("%s: the preview of %s can't be built: %s\n", s.logPrefix("QA"), c.backend.API, err))
 		return err
 	}
-	io.WriteString(s.logsWriter, fmt.Sprintf("QA: the preview of %s builds from %s at %s\n", c.backend.API, c.backend.Repository.BaseBranch, shortCommit(commit)))
+	io.WriteString(s.logsWriter, fmt.Sprintf("%s: the preview of %s builds from %s at %s\n", s.logPrefix("QA"), c.backend.API, c.backend.Repository.BaseBranch, shortCommit(commit)))
 	return nil
 }
 
 // fetchCompanionSource fetches the head of c's production branch into a new
 // bare repository of the stage's and returns its SHA ("" when the fetch
 // failed). A tree with a submodule fails.
-func (s *qaStage) fetchCompanionSource(ctx context.Context, c *qaCompanion) (string, error) {
+func (s *stackDeployer) fetchCompanionSource(ctx context.Context, c *qaCompanion) (string, error) {
 	entry := c.backend.Repository
 	branch := entry.BaseBranch
 	if !validBranchName(branch) {
@@ -292,7 +292,7 @@ func (s *qaStage) fetchCompanionSource(ctx context.Context, c *qaCompanion) (str
 	}
 	source, secret, err := s.newQAMergeResults().lookupFetchSource(ctx, entry)
 	if err != nil {
-		io.WriteString(s.logsWriter, fmt.Sprintf("QA: the installation token for %s couldn't be looked up: %s\n", entry.Name, scrubSecret(err.Error(), secret, false)))
+		io.WriteString(s.logsWriter, fmt.Sprintf("%s: the installation token for %s couldn't be looked up: %s\n", s.logPrefix("QA"), entry.Name, scrubSecret(err.Error(), secret, false)))
 		return "", errors.New("the repository's installation token couldn't be looked up")
 	}
 	if source == "" || strings.HasPrefix(source, "-") {
@@ -307,7 +307,7 @@ func (s *qaStage) fetchCompanionSource(ctx context.Context, c *qaCompanion) (str
 			return "", err
 		}
 		// The reason is the branch alone; the scrubbed git error is logged.
-		io.WriteString(s.logsWriter, fmt.Sprintf("QA: fetching %s of %s failed: %s\n", branch, entry.Name, err))
+		io.WriteString(s.logsWriter, fmt.Sprintf("%s: fetching %s of %s failed: %s\n", s.logPrefix("QA"), branch, entry.Name, err))
 		return "", fmt.Errorf("%s couldn't be fetched", branch)
 	}
 	out, err := g.run(ctx, o, "rev-parse", "--verify", "--quiet", qaCompanionSourceRef+"^{commit}")
@@ -333,7 +333,7 @@ func (s *qaStage) fetchCompanionSource(ctx context.Context, c *qaCompanion) (str
 // companionCheckout writes c's fetched commit into dir with an index of its
 // own. It fails when the source couldn't be fetched: the build never falls back
 // to anything else.
-func (s *qaStage) companionCheckout(c *qaCompanion) func(ctx context.Context, dir string) error {
+func (s *stackDeployer) companionCheckout(c *qaCompanion) func(ctx context.Context, dir string) error {
 	return func(ctx context.Context, dir string) error {
 		if !c.fetched {
 			return errors.New("its source wasn't fetched")
@@ -361,7 +361,7 @@ func (s *qaStage) companionCheckout(c *qaCompanion) func(ctx context.Context, di
 }
 
 // removeCompanionSources removes every companion's temporary directory.
-func (s *qaStage) removeCompanionSources() {
+func (s *stackDeployer) removeCompanionSources() {
 	for _, c := range s.companions {
 		if c.tmp != "" {
 			_ = os.RemoveAll(c.tmp)
@@ -376,7 +376,7 @@ type qaCompanionGit struct {
 	git, tmp, gitDir string
 }
 
-func (s *qaStage) companionGit(c *qaCompanion) qaCompanionGit {
+func (s *stackDeployer) companionGit(c *qaCompanion) qaCompanionGit {
 	git := s.fixTreesGit
 	if git == "" {
 		git = "git"
@@ -520,7 +520,7 @@ func (r *qaStackRound) companionOutputs() []qaCompanionOutput {
 
 // backendsNotDeployedOutputs is every NotDeployed item of the stage's lookup,
 // its frontend by entry name; nil when there are none.
-func (s *qaStage) backendsNotDeployedOutputs() []qaBackendNotDeployedOutput {
+func (s *stackDeployer) backendsNotDeployedOutputs() []qaBackendNotDeployedOutput {
 	var out []qaBackendNotDeployedOutput
 	for _, n := range s.companionsNotDeployed {
 		out = append(out, qaBackendNotDeployedOutput{Frontend: s.entryName(n.FrontendRepository), Variable: n.Variable, API: n.API, Reason: n.Reason})

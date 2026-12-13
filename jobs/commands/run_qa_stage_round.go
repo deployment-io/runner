@@ -185,7 +185,7 @@ func (ids *sitePreviewIDs) get(repository string) string {
 }
 
 // emitPreviewDeploy queues the running round's preview_deploy_finished event.
-func (s *qaStage) emitPreviewDeploy(r previewDeployResult) {
+func (s *stackDeployer) emitPreviewDeploy(r previewDeployResult) {
 	s.emitEvent(previewDeployFinishedEvent(s.eventRound, r))
 }
 
@@ -227,7 +227,7 @@ func qaFirstErrorLine(err error, max int) string {
 // roundWebPreviewDeps is a round's backend deploy deps: the tool's, around the
 // round's preview record, with its merge results and the stage's distributions
 // and test users, saving those test users for the Job.
-func (s *qaStage) roundWebPreviewDeps(previewDeps *agenttools.DeployStaticSitePreviewDeps) *agenttools.DeployWebServicePreviewDeps {
+func (s *stackDeployer) roundWebPreviewDeps(previewDeps *agenttools.DeployStaticSitePreviewDeps) *agenttools.DeployWebServicePreviewDeps {
 	var deps *agenttools.DeployWebServicePreviewDeps
 	if s.webPreviewDeps != nil {
 		deps = s.webPreviewDeps(previewDeps.Record)
@@ -253,7 +253,7 @@ func (s *qaStage) roundWebPreviewDeps(previewDeps *agenttools.DeployStaticSitePr
 
 // stopContext is a context cancelled when the user stops the Step, and its
 // cancel.
-func (s *qaStage) stopContext() (context.Context, context.CancelFunc) {
+func (s *stackDeployer) stopContext() (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		select {
@@ -266,7 +266,7 @@ func (s *qaStage) stopContext() (context.Context, context.CancelFunc) {
 }
 
 // stopped reports whether the user stopped the Step.
-func (s *qaStage) stopped() bool {
+func (s *stackDeployer) stopped() bool {
 	select {
 	case <-s.stopSignal:
 		return true

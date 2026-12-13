@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -217,48 +216,26 @@ func (b *dependencyBump) mirrorDir(name string) string {
 	return filepath.Join(b.workDir, "mirrors", name)
 }
 
-// addMirror records a repository to mirror, once: names that differ only in
-// case or a ".git" suffix are the same repository.
+// addMirror records a repository to mirror, once (moduleMirrors.add).
 func (b *dependencyBump) addMirror(ref dependencies.RepositoryRef) *bumpMirror {
-	name := strings.TrimSuffix(ref.Name, ".git")
-	key := strings.ToLower(name)
-	if m, ok := b.attemptState.mirrors[key]; ok {
-		m.alias(ref.Name)
-		return m
-	}
-	m := &bumpMirror{ref: ref, dir: name, url: "https://" + ref.Host + "/" + ref.Owner + "/" + name}
-	// A Task repository is fetched from its clone URL.
-	for _, entry := range b.in.repos {
-		if r, ok := cloneURLRef(entry.CloneURL); ok && b.scope.contains(r) && strings.EqualFold(r.Name, name) {
-			m.ref, m.dir, m.url, m.head = r, r.Name, entry.CloneURL, entry.BaseBranch
-			break
-		}
-	}
-	m.alias(ref.Name)
-	b.attemptState.mirrors[key] = m
-	b.attemptState.mirrorOrd = append(b.attemptState.mirrorOrd, key)
-	return m
+	return b.attemptState.mirrors.add(ref)
 }
 
 // addInScope records a mirror for every name of m that a repository in the
 // org scope provides.
 func (b *dependencyBump) addInScope(eco dependencies.Ecosystem, m dependencies.Manifest) {
-	names := make([]string, 0, len(m.Requires))
-	for name := range m.Requires {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if ref, ok := eco.Source(name); ok && b.scope.contains(ref) {
-			b.addMirror(ref)
-		}
-	}
+	b.attemptState.mirrors.addInScope(eco, m, nil)
+}
+
+// newMirrors is an attempt's empty set of mirrors, under mirrors/.
+func (b *dependencyBump) newMirrors() *moduleMirrors {
+	return newModuleMirrors(filepath.Join(b.workDir, "mirrors"), b.scope, b.in.repos, b.withToken)
 }
 
 // tooManyMirrors fails every target when the bump needs more mirrors than it
 // may fetch.
 func (b *dependencyBump) tooManyMirrors() bool {
-	if len(b.attemptState.mirrors) <= dependencyBumpMaxMirrors {
+	if b.attemptState.mirrors.count() <= dependencyBumpMaxMirrors {
 		return false
 	}
 	b.failOpen(fmt.Sprintf("the bump needs more than %d private repositories", dependencyBumpMaxMirrors))
@@ -296,14 +273,13 @@ func (b *dependencyBump) fetchMirrors() bool {
 	if b.tooManyMirrors() {
 		return false
 	}
-	for _, key := range b.attemptState.mirrorOrd {
-		if !b.fetchMirror(b.attemptState.mirrors[key]) {
+	for _, m := range b.attemptState.mirrors.all() {
+		if !b.fetchMirror(m) {
 			return false
 		}
 	}
-	for _, key := range b.attemptState.mirrorOrd {
-		m := b.attemptState.mirrors[key]
-		if err := b.linkMirror(m); err != nil {
+	for _, m := range b.attemptState.mirrors.all() {
+		if err := b.attemptState.mirrors.link(m); err != nil {
 			b.failOpen(fmt.Sprintf("couldn't fetch %s/%s/%s: %s", m.ref.Host, m.ref.Owner, m.ref.Name, err))
 			return false
 		}
@@ -408,32 +384,6 @@ func (b *dependencyBump) pinContains(m *bumpMirror, pinned, merged string) (bool
 // Ecosystem.PinnedCommit returns it.
 var dependencyPinnedCommitRe = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
-// linkMirror points every other spelling of m's name at mirrors/<dir>: some
-// hosts (GitLab) advertise their repositories with ".git", and a module path
-// may spell the repository in another case than its clone URL does.
-func (b *dependencyBump) linkMirror(m *bumpMirror) error {
-	links := []string{m.dir + ".git"}
-	for _, a := range m.aliases {
-		name := strings.TrimSuffix(a, ".git")
-		links = append(links, name, name+".git")
-	}
-	done := map[string]bool{m.dir: true}
-	for _, link := range links {
-		if done[link] {
-			continue
-		}
-		done[link] = true
-		// On a case-insensitive filesystem the spelling already resolves.
-		if _, err := os.Lstat(b.mirrorDir(link)); err == nil {
-			continue
-		}
-		if err := os.Symlink(m.dir, b.mirrorDir(link)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // fetchMirror fetches m once: every branch and every tag into a bare
 // repository whose config names only the plain URL. A failure fails every
 // target.
@@ -442,51 +392,13 @@ func (b *dependencyBump) fetchMirror(m *bumpMirror) bool {
 		return true
 	}
 	name := m.ref.Host + "/" + m.ref.Owner + "/" + m.ref.Name
-	if err := b.mirror(m); err != nil {
+	if err := b.attemptState.mirrors.fetch(m); err != nil {
 		b.failOpen(fmt.Sprintf("couldn't fetch %s: %s", name, err))
 		return false
 	}
 	m.fetched = true
 	b.logf("mirrored %s", name)
 	return true
-}
-
-func (b *dependencyBump) mirror(m *bumpMirror) error {
-	repository, err := git.PlainInit(b.mirrorDir(m.dir), true)
-	if err != nil {
-		return err
-	}
-	if _, err := repository.CreateRemote(&config.RemoteConfig{Name: "origin", URLs: []string{m.url}}); err != nil {
-		return err
-	}
-	err = b.withToken(func(auth *http.BasicAuth) error {
-		err := repository.Fetch(&git.FetchOptions{
-			RemoteName: "origin",
-			RemoteURL:  m.url,
-			Auth:       auth,
-			RefSpecs:   []config.RefSpec{"+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"},
-			Tags:       git.NoTags,
-			Force:      true,
-		})
-		if errors.Is(err, git.NoErrAlreadyUpToDate) {
-			return nil
-		}
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	// HEAD names the default branch when it's known, so the mirror reads as
-	// its repository does.
-	for _, head := range []string{m.head, "main", "master"} {
-		if head == "" {
-			continue
-		}
-		if _, err := repository.Reference(plumbing.NewBranchReferenceName(head), false); err == nil {
-			return repository.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.NewBranchReferenceName(head)))
-		}
-	}
-	return nil
 }
 
 // readLibrary checks that t's merged commit is in its mirror and reads the
