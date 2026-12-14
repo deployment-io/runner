@@ -51,6 +51,14 @@ func (f *fakeEcsRollout) UpdateService(context.Context, *ecs.UpdateServiceInput,
 	return nil, errors.New("unexpected UpdateService")
 }
 
+func (f *fakeEcsRollout) ListTasks(context.Context, *ecs.ListTasksInput, ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
+	return nil, errors.New("unexpected ListTasks")
+}
+
+func (f *fakeEcsRollout) DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
+	return nil, errors.New("unexpected DescribeTasks")
+}
+
 // rollout is a service whose deployments are the waited-on one in state (with
 // reason) beside an older ACTIVE one, at runningCount == desiredCount.
 func rollout(state ecsTypes.DeploymentRolloutState, reason string) *ecs.DescribeServicesOutput {

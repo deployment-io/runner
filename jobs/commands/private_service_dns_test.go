@@ -170,10 +170,15 @@ type fakeEcsService struct {
 	earlier []ecsTypes.Deployment
 	// updateErrs[i] is what the i-th UpdateService call returns.
 	updateErrs []error
-	// services, when set, are what DescribeServices returns in turn in place of
-	// service (the last one again once they run out); describes counts its calls.
-	services  []*ecsTypes.Service
-	describes int
+	// runningTasks are the task ARNs ListTasks returns; listErr fails it.
+	runningTasks []string
+	listErr      error
+	listInputs   []*ecs.ListTasksInput
+	// taskReads are what DescribeTasks returns in turn (the last one again once
+	// they run out); describeTasksErr fails it.
+	taskReads           []*ecs.DescribeTasksOutput
+	describeTasksErr    error
+	describeTasksInputs []*ecs.DescribeTasksInput
 }
 
 const (
@@ -196,12 +201,8 @@ func (f *fakeEcsService) deploymentsOutput(deploymentID string) []ecsTypes.Deplo
 
 func (f *fakeEcsService) DescribeServices(_ context.Context, in *ecs.DescribeServicesInput, _ ...func(*ecs.Options)) (*ecs.DescribeServicesOutput, error) {
 	f.calls = append(f.calls, "DescribeServices "+strings.Join(in.Services, ","))
-	f.describes++
 	if f.describeErr != nil {
 		return nil, f.describeErr
-	}
-	if f.services != nil {
-		return &ecs.DescribeServicesOutput{Services: []ecsTypes.Service{*f.services[min(f.describes, len(f.services))-1]}}, nil
 	}
 	if f.service == nil {
 		return &ecs.DescribeServicesOutput{}, nil
@@ -224,6 +225,24 @@ func (f *fakeEcsService) UpdateService(_ context.Context, in *ecs.UpdateServiceI
 	}
 	return &ecs.UpdateServiceOutput{Service: &ecsTypes.Service{ServiceArn: aws.String(testEcsServiceArn),
 		Deployments: f.deploymentsOutput(testUpdatedDeploymentID)}}, nil
+}
+
+func (f *fakeEcsService) ListTasks(_ context.Context, in *ecs.ListTasksInput, _ ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
+	f.calls = append(f.calls, "ListTasks "+aws.ToString(in.ServiceName))
+	f.listInputs = append(f.listInputs, in)
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return &ecs.ListTasksOutput{TaskArns: f.runningTasks}, nil
+}
+
+func (f *fakeEcsService) DescribeTasks(_ context.Context, in *ecs.DescribeTasksInput, _ ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
+	f.calls = append(f.calls, "DescribeTasks "+strings.Join(in.Tasks, ","))
+	f.describeTasksInputs = append(f.describeTasksInputs, in)
+	if f.describeTasksErr != nil {
+		return nil, f.describeTasksErr
+	}
+	return f.taskReads[min(len(f.describeTasksInputs), len(f.taskReads))-1], nil
 }
 
 // liveService is a running service with Service Connect at testAlias in
