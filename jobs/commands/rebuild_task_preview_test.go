@@ -379,7 +379,7 @@ func TestRebuildBackendFailedSendsAwaitingBackendEvents(t *testing.T) {
 	f.ensured = map[string]agenttools.PreviewState{"0-web": hostnamed(webHostname), "1-api": hostnamed(apiHostname), "2-orders": {}}
 	f.deployErr = map[string]error{"backend:2-orders": errors.New("the image build failed")}
 	d, _ := rebuildTestDeployer(t, f, []string{"web", "api", "orders"}, []string{"0-web"}, []string{"1-api", "2-orders"})
-	// The API's hostname never answers, and isn't given up on for 10 minutes.
+	// The API's hostname never answers, and isn't given up on for 25 minutes.
 	server := &fakeHostnameServer{cert: acmTypes.CertificateStatusIssued, silent: map[string]bool{apiHostname: true}}
 	d.hostnames = server.hostnames()
 	done := make(chan error, 1)
