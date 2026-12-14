@@ -293,14 +293,17 @@ func reconcileSPAErrorResponses(config *cloudfrontTypes.DistributionConfig, isSP
 	return changed
 }
 
-// reconcileExistingPreviewDistribution applies reconcilePreviewRouting to a
+// reconcileExistingPreviewDistribution applies reconcilePreviewRouting and
+// withPreviewAlias (alias nil: no alias change, and none is ever removed) to a
 // deployed preview distribution, updating it only when its config changed.
-func reconcileExistingPreviewDistribution(cf previewDistributions, distID string, isSPA bool, routingARN string) (bool, error) {
+func reconcileExistingPreviewDistribution(cf previewDistributions, distID string, isSPA bool, routingARN string, alias *PreviewHostname) (bool, error) {
 	got, err := cf.GetDistributionConfig(context.TODO(), &cloudfront.GetDistributionConfigInput{Id: aws.String(distID)})
 	if err != nil {
 		return false, fmt.Errorf("get preview distribution config: %w", err)
 	}
-	if !reconcilePreviewRouting(got.DistributionConfig, isSPA, routingARN) {
+	routingChanged := reconcilePreviewRouting(got.DistributionConfig, isSPA, routingARN)
+	aliasChanged := withPreviewAlias(got.DistributionConfig, alias)
+	if !routingChanged && !aliasChanged {
 		return false, nil
 	}
 	if _, err = cf.UpdateDistribution(context.TODO(), &cloudfront.UpdateDistributionInput{

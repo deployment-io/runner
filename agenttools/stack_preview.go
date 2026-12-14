@@ -63,7 +63,7 @@ var reservePreviewDist = ReservePreviewDistribution
 // created in this run for its probe (PreviewRecord.SetDeployProbe).
 func ReserveStaticSitePreview(ctx context.Context, deps DeployStaticSitePreviewDeps, p StaticSitePreviewPlan) (string, error) {
 	deps = withPreviewIDObserved(deps, p.plan.repository)
-	previewID, existing, err := ensurePreview(ctx, deps.Store, p.plan.serviceName)
+	previewID, existing, err := ensurePreview(ctx, deps.Store, p.plan.serviceName, p.DeploymentName)
 	if err != nil {
 		return "", fmt.Errorf("ensure preview record: %w", err)
 	}
@@ -80,12 +80,15 @@ func ReserveStaticSitePreview(ctx context.Context, deps DeployStaticSitePreviewD
 	if err != nil {
 		return "", err
 	}
+	serving := previewServing{hostnames: deps.Hostnames, plan: deps.HostnamePlan, record: deps.Record}
+	alias := serving.alias(ctx, previewID, existing)
 	res, err := reservePreviewDist(StaticPreviewDeployInput{
 		OrgID:            deps.OrgID,
 		PreviewID:        previewID,
 		Region:           deps.Region,
 		IsSPA:            p.plan.site.IsSpa,
 		SkipDeployWait:   true,
+		Alias:            alias,
 		S3Client:         s3Client,
 		CloudfrontClient: cfClient,
 		// Saved the moment it exists, so a failing bucket policy still leaves it saved.
@@ -111,7 +114,26 @@ func ReserveStaticSitePreview(ctx context.Context, deps DeployStaticSitePreviewD
 	previewURL := "https://" + res.DomainName
 	deps.Record.AddURL(previewURL)
 	deps.Record.SetDeployProbe(previewURL, true, "")
+	if res.Aliased {
+		// The round collects it; until then the site is at its cloudfront.net URL.
+		serving.url(ctx, previewID, alias, res.DomainName)
+	}
 	return previewURL, nil
+}
+
+// EnsureStaticSitePreview find-or-creates the preview record of p as its
+// reservation and deploy do: its id and what is on record, the hostname
+// deployment-server assigned it included. A stack round asks it before
+// deciding its hostnames.
+func EnsureStaticSitePreview(ctx context.Context, deps DeployStaticSitePreviewDeps, p StaticSitePreviewPlan) (string, PreviewState, error) {
+	deps = withPreviewIDObserved(deps, p.plan.repository)
+	return ensurePreview(ctx, deps.Store, p.plan.serviceName, p.DeploymentName)
+}
+
+// EnsureWebServicePreview is EnsureStaticSitePreview for the backend preview
+// of p.
+func EnsureWebServicePreview(ctx context.Context, deps DeployWebServicePreviewDeps, p WebServicePreviewPlan) (string, PreviewState, error) {
+	return ensurePreview(ctx, deps.Store, p.plan.serviceName, p.plan.service.DeploymentName)
 }
 
 // DeployStaticSitePreviewWith builds and deploys the preview of p as
@@ -121,6 +143,7 @@ func ReserveStaticSitePreview(ctx context.Context, deps DeployStaticSitePreviewD
 func DeployStaticSitePreviewWith(ctx context.Context, deps DeployStaticSitePreviewDeps, p StaticSitePreviewPlan, variables map[string]string) (string, error) {
 	plan := p.plan
 	plan.wired = variables
+	deps.productionServiceName = p.DeploymentName
 	out, err := buildRunnerBuiltPreview(ctx, deps, plan)
 	if err != nil {
 		return "", err

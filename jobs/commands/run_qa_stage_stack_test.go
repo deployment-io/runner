@@ -66,6 +66,26 @@ type fakeStackOps struct {
 	backendVars map[string]map[string]string
 	siteDeps    []agenttools.DeployStaticSitePreviewDeps
 	webDeps     []agenttools.DeployWebServicePreviewDeps
+
+	// ensured is what each preview's record holds before its deploy (its
+	// hostname), by repository; nil: the round decides no hostnames. A deploy
+	// gives its distribution the hostname its round's plan chooses — unless
+	// CloudFront refuses it (refused) — and starts its activation, as the
+	// real deploys do. A site's preview id is "site-<repo>", a backend's
+	// "backend-<repo>".
+	ensured map[string]agenttools.PreviewState
+	refused map[string]bool
+}
+
+// alias starts the activation of the hostname the round's plan chooses for
+// the preview previewID of repo deployed at cloudURL.
+func (f *fakeStackOps) alias(ctx context.Context, plan *agenttools.PreviewHostnamePlan, repo, previewID, cloudURL string) {
+	if plan == nil || f.ensured == nil || f.refused[repo] {
+		return
+	}
+	if h := plan.Choose(ctx, previewID, f.ensured[repo]); h != nil {
+		plan.Start(previewID, h.Hostname, strings.TrimPrefix(cloudURL, "https://")+".")
+	}
 }
 
 func stackHost(prefix, repo string) string {
@@ -80,7 +100,7 @@ func (f *fakeStackOps) event(e string) {
 
 func (f *fakeStackOps) ops() *qaStackOps {
 	f.siteVars, f.backendVars = map[string]map[string]string{}, map[string]map[string]string{}
-	return &qaStackOps{
+	ops := &qaStackOps{
 		planSite: func(_ agenttools.DeployStaticSitePreviewDeps, repo string) (agenttools.StaticSitePreviewPlan, error) {
 			f.event("plan site " + repo)
 			if err := f.planErr["site:"+repo]; err != nil {
@@ -99,7 +119,7 @@ func (f *fakeStackOps) ops() *qaStackOps {
 			}
 			return stackHost("s", p.Repository), nil
 		},
-		deploySite: func(_ context.Context, deps agenttools.DeployStaticSitePreviewDeps, p agenttools.StaticSitePreviewPlan, vars map[string]string) (string, error) {
+		deploySite: func(ctx context.Context, deps agenttools.DeployStaticSitePreviewDeps, p agenttools.StaticSitePreviewPlan, vars map[string]string) (string, error) {
 			f.event("deploy site " + p.Repository)
 			f.siteDeps = append(f.siteDeps, deps)
 			if deps.OnPreviewID != nil {
@@ -109,6 +129,9 @@ func (f *fakeStackOps) ops() *qaStackOps {
 			if err := f.deployErr["site:"+p.Repository]; err != nil {
 				return "", err
 			}
+			// As the real deploy does after creating its distribution.
+			deps.Record.SetDeployProbe(stackHost("s", p.Repository), true, "assets/app.js")
+			f.alias(ctx, deps.HostnamePlan, p.Repository, "site-"+p.Repository, stackHost("s", p.Repository))
 			return stackHost("s", p.Repository), nil
 		},
 		planBackend: func(_ agenttools.DeployWebServicePreviewDeps, repo string) (agenttools.WebServicePreviewPlan, error) {
@@ -134,6 +157,10 @@ func (f *fakeStackOps) ops() *qaStackOps {
 			}
 			url := stackHost("b", p.Repository)
 			d := f.seeds[p.Repository]
+			if f.ensured != nil {
+				d.PreviewID = "backend-" + p.Repository
+				f.alias(context.Background(), deps.HostnamePlan, p.Repository, d.PreviewID, url)
+			}
 			if d.Seed == agenttools.PreviewSeedSucceeded && deps.TestUsers != nil {
 				if _, err := deps.TestUsers.For(d.PreviewID, d.Roles); err != nil {
 					return agenttools.WebServicePreviewDeployed{}, err
@@ -180,6 +207,17 @@ func (f *fakeStackOps) ops() *qaStackOps {
 			return agenttools.PreviewPagesProbe{Reason: "GET / answered 404 application/json"}
 		},
 	}
+	if f.ensured != nil {
+		ops.ensureSite = func(_ context.Context, _ agenttools.DeployStaticSitePreviewDeps, p agenttools.StaticSitePreviewPlan) (string, agenttools.PreviewState, error) {
+			f.event("ensure site " + p.Repository)
+			return "site-" + p.Repository, f.ensured[p.Repository], nil
+		}
+		ops.ensureBackend = func(_ context.Context, _ agenttools.DeployWebServicePreviewDeps, p agenttools.WebServicePreviewPlan) (string, agenttools.PreviewState, error) {
+			f.event("ensure backend " + p.Repository)
+			return "backend-" + p.Repository, f.ensured[p.Repository], nil
+		}
+	}
+	return ops
 }
 
 // webLink is a link from the site 0-web ("web") to the API 1-api ("api").

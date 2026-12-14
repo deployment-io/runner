@@ -156,12 +156,43 @@ type fakeWebCloudFront struct {
 	mu      sync.Mutex
 	creates []*cloudfront.CreateDistributionInput
 	err     error
+	// createErrs fail the creates in turn, before err.
+	createErrs []error
+	// config is the reused distribution's; updates are its updates, failing
+	// with updateErr.
+	config    *cloudfrontTypes.DistributionConfig
+	updates   []*cloudfront.UpdateDistributionInput
+	updateErr error
+}
+
+func (f *fakeWebCloudFront) GetDistributionConfig(_ context.Context, in *cloudfront.GetDistributionConfigInput, _ ...func(*cloudfront.Options)) (*cloudfront.GetDistributionConfigOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	config := f.config
+	if config == nil {
+		config = &cloudfrontTypes.DistributionConfig{}
+	}
+	return &cloudfront.GetDistributionConfigOutput{DistributionConfig: config, ETag: aws.String("etag-" + aws.ToString(in.Id))}, nil
+}
+
+func (f *fakeWebCloudFront) UpdateDistribution(_ context.Context, in *cloudfront.UpdateDistributionInput, _ ...func(*cloudfront.Options)) (*cloudfront.UpdateDistributionOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updates = append(f.updates, in)
+	return &cloudfront.UpdateDistributionOutput{}, f.updateErr
 }
 
 func (f *fakeWebCloudFront) CreateDistribution(_ context.Context, in *cloudfront.CreateDistributionInput, _ ...func(*cloudfront.Options)) (*cloudfront.CreateDistributionOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.creates = append(f.creates, in)
+	if len(f.createErrs) > 0 {
+		err := f.createErrs[0]
+		f.createErrs = f.createErrs[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -174,15 +205,18 @@ type fakeWebStore struct {
 	mu       sync.Mutex
 	existing PreviewState
 	ensured  []string
-	saved    []PreviewState
+	// production are the production service names EnsurePreview was given.
+	production []string
+	saved      []PreviewState
 	// err fails EnsurePreview: the deploy gets no preview id.
 	err error
 }
 
-func (s *fakeWebStore) EnsurePreview(serviceName string) (string, PreviewState, error) {
+func (s *fakeWebStore) EnsurePreview(serviceName, productionServiceName string) (string, PreviewState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensured = append(s.ensured, serviceName)
+	s.production = append(s.production, productionServiceName)
 	if s.err != nil {
 		return "", PreviewState{}, s.err
 	}

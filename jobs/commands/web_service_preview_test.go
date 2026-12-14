@@ -820,7 +820,7 @@ func byKey[V any](m map[string]V, key string) (V, bool) {
 
 type seededBackendsStore struct{ b seededBackends }
 
-func (s seededBackendsStore) EnsurePreview(serviceName string) (string, agenttools.PreviewState, error) {
+func (s seededBackendsStore) EnsurePreview(serviceName, _ string) (string, agenttools.PreviewState, error) {
 	if id, ok := byKey(s.b.ids, serviceName); ok {
 		return id, agenttools.PreviewState{}, nil
 	}

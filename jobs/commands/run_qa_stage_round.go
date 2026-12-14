@@ -117,9 +117,12 @@ type qaBackend struct {
 // synchronously and through deploy_web_service_preview's own plan and deploy:
 // from the round's merge results, into the round's preview record (so the
 // verify tools accept its URL), with the stage's one distributions memo, its
-// output in the Step log. A failed deploy is an entry for the agent to report;
-// when every backend failed and there is no static site to check, the round
-// can't run and the first failure is returned.
+// output in the Step log. Each backend is a single preview outside a stack:
+// its hostname's activation runs in the background while the next deploys,
+// and the round waits for them all together before naming their URLs
+// (finishBackendHostname). A failed deploy is an entry for the agent to
+// report; when every backend failed and there is no static site to check, the
+// round can't run and the first failure is returned.
 func (s *qaStage) deployBackends(label string, previewDeps *agenttools.DeployStaticSitePreviewDeps) ([]qaBackend, error) {
 	if len(s.backends) == 0 {
 		return nil, nil
@@ -131,9 +134,16 @@ func (s *qaStage) deployBackends(label string, previewDeps *agenttools.DeploySta
 	}
 	ctx, cancel := s.stopContext()
 	defer cancel()
-	var out []qaBackend
-	firstErr := ""
-	deployed := 0
+	if deps.Hostnames != nil {
+		deps.HostnamePlan = agenttools.NewPreviewHostnamePlan(ctx, deps.Hostnames)
+	}
+	type deployedBackend struct {
+		repository string
+		d          agenttools.WebServicePreviewDeployed
+		err        error
+		facts      *previewDeployFacts
+	}
+	var deployed []deployedBackend
 	for _, repository := range s.backends {
 		io.WriteString(s.logsWriter, fmt.Sprintf("%s: deploying the backend preview of %s\n", label, repository))
 		repositoryDeps, facts := recordPreviewDeploy(*deps)
@@ -141,23 +151,60 @@ func (s *qaStage) deployBackends(label string, previewDeps *agenttools.DeploySta
 		if s.stopped() {
 			return nil, types.ErrJobStoppedByUser
 		}
-		s.emitPreviewDeploy(previewDeployResult{repo: s.entryName(repository), kind: qaPreviewBackend, url: d.URL, err: err, details: facts.result(d)})
+		deployed = append(deployed, deployedBackend{repository: repository, d: d, err: err, facts: facts})
+	}
+	var out []qaBackend
+	firstErr := ""
+	succeeded := 0
+	for _, b := range deployed {
+		d, err := b.d, b.err
+		if err == nil {
+			d = s.finishBackendHostname(label, b.repository, deps.HostnamePlan, deps.Record, d)
+			if s.stopped() {
+				return nil, types.ErrJobStoppedByUser
+			}
+		}
+		s.emitPreviewDeploy(previewDeployResult{repo: s.entryName(b.repository), kind: qaPreviewBackend, url: d.URL, err: err, details: b.facts.result(d)})
 		if err != nil {
-			io.WriteString(s.logsWriter, fmt.Sprintf("%s: the backend preview of %s failed to deploy: %s\n", label, repository, err))
-			out = append(out, qaBackend{Repository: repository, Error: qaBackendError(err)})
+			io.WriteString(s.logsWriter, fmt.Sprintf("%s: the backend preview of %s failed to deploy: %s\n", label, b.repository, err))
+			out = append(out, qaBackend{Repository: b.repository, Error: qaBackendError(err)})
 			if firstErr == "" {
 				firstErr = qaBackendError(err)
 			}
 			continue
 		}
-		io.WriteString(s.logsWriter, fmt.Sprintf("%s: the backend preview of %s is deployed at %s (health check %s)\n", label, repository, d.URL, d.HealthURL))
-		out = append(out, qaBackend{Repository: repository, URL: d.URL, HealthURL: d.HealthURL})
-		deployed++
+		io.WriteString(s.logsWriter, fmt.Sprintf("%s: the backend preview of %s is deployed at %s (health check %s)\n", label, b.repository, d.URL, d.HealthURL))
+		out = append(out, qaBackend{Repository: b.repository, URL: d.URL, HealthURL: d.HealthURL})
+		succeeded++
 	}
-	if deployed == 0 && len(s.repositories) == 0 {
+	if succeeded == 0 && len(s.repositories) == 0 {
 		return out, fmt.Errorf("the backend preview failed to deploy: %s", firstErr)
 	}
 	return out, nil
+}
+
+// finishBackendHostname waits for the activation of the deployed backend d's
+// hostname under plan, if one started: d served at https://<hostname> once
+// it answered — both hosts recorded for the verify tools — else d as it is,
+// at its cloudfront.net URL.
+func (s *qaStage) finishBackendHostname(label, repository string, plan *agenttools.PreviewHostnamePlan, record *agenttools.PreviewRecord, d agenttools.WebServicePreviewDeployed) agenttools.WebServicePreviewDeployed {
+	hostname, res, ok := plan.Wait(d.PreviewID)
+	if !ok {
+		return d
+	}
+	if !res.Answered {
+		io.WriteString(s.logsWriter, fmt.Sprintf("%s: the backend preview of %s keeps %s\n", label, repository, d.URL))
+		return d
+	}
+	hostURL := "https://" + hostname
+	record.AddURL(d.URL)
+	record.AddURL(hostURL)
+	record.ShareProbe(d.URL, hostURL)
+	if d.HealthURL != "" {
+		d.HealthURL = hostURL + strings.TrimPrefix(d.HealthURL, d.URL)
+	}
+	d.URL = hostURL
+	return d
 }
 
 // sitePreviewIDs are the preview ids a round's site deploys got, by
@@ -235,6 +282,7 @@ func (s *stackDeployer) roundWebPreviewDeps(previewDeps *agenttools.DeployStatic
 		deps = buildWebServicePreviewDeps(s.ctx, s.parameters, s.workDirHost, s.logsWriter, previewDeps.Record)
 	}
 	deps.MergeResult = previewDeps.MergeResult
+	deps.Hostnames = previewDeps.Hostnames
 	if s.webDistributions == nil {
 		s.webDistributions = agenttools.NewWebPreviewDistributions()
 	}

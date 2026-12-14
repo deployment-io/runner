@@ -31,6 +31,14 @@ type PreviewState struct {
 	LoadBalancerDns    string
 	EcsServiceArn      string
 
+	// Hostname is the hostname deployment-server assigned the preview
+	// (<service>-<tag>.<org>.deploymentpreview.com) and CertificateDomain the
+	// wildcard its certificate covers ("*.<org>.deploymentpreview.com"); both ""
+	// when it assigned none. Read from EnsurePreview only, never saved: the
+	// preview uses its hostname only when both are set (preview_hostname.go).
+	Hostname          string
+	CertificateDomain string
+
 	// Database (RDS) resources land here as that tool arrives — e.g. RdsDatabaseArn /
 	// RdsEndpoint. Adding a field (not a method) keeps PreviewStore fixed and every
 	// existing deploy tool untouched.
@@ -42,8 +50,11 @@ type PreviewState struct {
 type PreviewStore interface {
 	// EnsurePreview find-or-creates the persisted record for the named service under the
 	// task's ephemeral env and returns its id plus any resources a prior deploy saved
-	// (zero-valued PreviewState on the first deploy). Idempotent; round-trips the server.
-	EnsurePreview(serviceName string) (previewID string, existing PreviewState, err error)
+	// (zero-valued PreviewState on the first deploy). productionServiceName is the
+	// production deployment the preview is built like, "" when there is none:
+	// deployment-server names the preview's hostname after it. Idempotent;
+	// round-trips the server.
+	EnsurePreview(serviceName, productionServiceName string) (previewID string, existing PreviewState, err error)
 
 	// SavePreview persists freshly created resources back onto the record so the next
 	// call / step / runner reuses them. Best-effort (fire-and-forget for the caller).

@@ -1,0 +1,730 @@
+package agenttools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/acm"
+	acmTypes "github.com/aws/aws-sdk-go-v2/service/acm/types"
+	cloudfrontTypes "github.com/aws/aws-sdk-go-v2/service/cloudfront/types"
+	"github.com/deployment-io/deployment-runner-kit/task_previews"
+)
+
+const (
+	testCertDomain = "*.x7f2q9.deploymentpreview.com"
+	testHostname   = "web-k3m9qz.x7f2q9.deploymentpreview.com"
+	testCertArn    = "arn:aws:acm:us-east-1:1:certificate/issued"
+)
+
+// fakeHostnames fakes everything PreviewHostnames reaches: the IAM grant, ACM,
+// the two report RPCs and the HTTPS probe, recording the calls in order.
+type fakeHostnames struct {
+	mu    sync.Mutex
+	calls []string
+
+	grantErr error
+	// pages are what ListCertificates returns, page by page; details what
+	// DescribeCertificate returns by ARN; requestArn RequestCertificate's ARN.
+	pages      [][]acmTypes.CertificateSummary
+	details    map[string]*acmTypes.CertificateDetail
+	requestArn string
+	requested  []*acm.RequestCertificateInput
+
+	certReports [][3]string
+	// written and reportErr are ReportHostname's answer; hostReports its
+	// calls, "<preview>|<hostname>|<domain>".
+	written     bool
+	reportErr   error
+	hostReports []string
+	// answerAfter is how many probes fail before one answers; -1 never.
+	answerAfter int
+	probes      int
+}
+
+func (f *fakeHostnames) record(call string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call)
+}
+
+func (f *fakeHostnames) callList() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string{}, f.calls...)
+}
+
+func (f *fakeHostnames) ListCertificates(_ context.Context, in *acm.ListCertificatesInput, _ ...func(*acm.Options)) (*acm.ListCertificatesOutput, error) {
+	f.record("list")
+	page := 0
+	if in.NextToken != nil {
+		fmt.Sscan(aws.ToString(in.NextToken), &page)
+	}
+	out := &acm.ListCertificatesOutput{}
+	if page < len(f.pages) {
+		out.CertificateSummaryList = f.pages[page]
+	}
+	if page+1 < len(f.pages) {
+		out.NextToken = aws.String(fmt.Sprint(page + 1))
+	}
+	return out, nil
+}
+
+func (f *fakeHostnames) RequestCertificate(_ context.Context, in *acm.RequestCertificateInput, _ ...func(*acm.Options)) (*acm.RequestCertificateOutput, error) {
+	f.record("request")
+	f.requested = append(f.requested, in)
+	return &acm.RequestCertificateOutput{CertificateArn: aws.String(f.requestArn)}, nil
+}
+
+func (f *fakeHostnames) DescribeCertificate(_ context.Context, in *acm.DescribeCertificateInput, _ ...func(*acm.Options)) (*acm.DescribeCertificateOutput, error) {
+	f.record("describe")
+	return &acm.DescribeCertificateOutput{Certificate: f.details[aws.ToString(in.CertificateArn)]}, nil
+}
+
+func (f *fakeHostnames) hostnames(logs io.Writer) *PreviewHostnames {
+	return &PreviewHostnames{
+		GrantACM: func(context.Context) error { f.record("grant"); return f.grantErr },
+		ACM:      func(context.Context) (PreviewACM, error) { return f, nil },
+		ReportCertificate: func(domain, name, value string) (bool, error) {
+			f.record("report certificate")
+			f.mu.Lock()
+			f.certReports = append(f.certReports, [3]string{domain, name, value})
+			f.mu.Unlock()
+			return true, nil
+		},
+		ReportHostname: func(previewID, hostname, domain string) (bool, error) {
+			f.record("report hostname")
+			f.mu.Lock()
+			f.hostReports = append(f.hostReports, previewID+"|"+hostname+"|"+domain)
+			f.mu.Unlock()
+			return f.written, f.reportErr
+		},
+		Answers: func(context.Context, string) error {
+			f.record("probe")
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.probes++
+			if f.answerAfter < 0 || f.probes <= f.answerAfter {
+				return errors.New("no such host")
+			}
+			return nil
+		},
+		Logs: logs,
+	}
+}
+
+// issuedFakes are fakes whose certificate for testCertDomain is ISSUED and
+// whose hostnames are written and answer at once.
+func issuedFakes() *fakeHostnames {
+	return &fakeHostnames{written: true,
+		pages: [][]acmTypes.CertificateSummary{{{CertificateArn: aws.String(testCertArn), DomainName: aws.String(testCertDomain), Status: acmTypes.CertificateStatusIssued}}}}
+}
+
+// fastHostnameProbes makes a hostname's probes 1ms apart for at most limit.
+func fastHostnameProbes(t *testing.T, limit time.Duration) {
+	t.Helper()
+	interval, saved := PreviewHostnameProbeInterval, PreviewHostnameAnswerLimit
+	PreviewHostnameProbeInterval, PreviewHostnameAnswerLimit = time.Millisecond, limit
+	t.Cleanup(func() { PreviewHostnameProbeInterval, PreviewHostnameAnswerLimit = interval, saved })
+}
+
+func summary(arn, domain string, status acmTypes.CertificateStatus) acmTypes.CertificateSummary {
+	return acmTypes.CertificateSummary{CertificateArn: aws.String(arn), DomainName: aws.String(domain), Status: status}
+}
+
+func pendingDetail(record bool) *acmTypes.CertificateDetail {
+	d := &acmTypes.CertificateDetail{Status: acmTypes.CertificateStatusPendingValidation,
+		DomainValidationOptions: []acmTypes.DomainValidation{{DomainName: aws.String(testCertDomain)}}}
+	if record {
+		d.DomainValidationOptions[0].ResourceRecord = &acmTypes.ResourceRecord{
+			Name: aws.String("_3f1a.x7f2q9.deploymentpreview.com."), Value: aws.String("_9b2c.acm-validations.aws."), Type: acmTypes.RecordTypeCname}
+	}
+	return d
+}
+
+// The organization's certificate is found (ISSUED preferred, on any page) or
+// requested exactly so; its validation record is reported only while it is
+// PENDING_VALIDATION and ACM shows one; it is never waited for.
+func TestPreviewCertificate(t *testing.T) {
+	wantRequest := &acm.RequestCertificateInput{
+		DomainName:       aws.String(testCertDomain),
+		ValidationMethod: acmTypes.ValidationMethodDns,
+		KeyAlgorithm:     acmTypes.KeyAlgorithmRsa2048,
+		Options:          &acmTypes.CertificateOptions{CertificateTransparencyLoggingPreference: acmTypes.CertificateTransparencyLoggingPreferenceEnabled},
+		IdempotencyToken: aws.String("663b61696a79d4bde31b6ca957ee81b2"),
+	}
+	wantReport := [][3]string{{testCertDomain, "_3f1a.x7f2q9.deploymentpreview.com.", "_9b2c.acm-validations.aws."}}
+	for _, tc := range []struct {
+		name        string
+		fakes       *fakeHostnames
+		wantArn     string
+		wantRequest bool
+		wantReports [][3]string
+		wantCalls   string
+	}{
+		{name: "issued preferred over pending, on a later page",
+			fakes: &fakeHostnames{pages: [][]acmTypes.CertificateSummary{
+				{summary("arn:pending", testCertDomain, acmTypes.CertificateStatusPendingValidation), summary("arn:other", "*.other.deploymentpreview.com", acmTypes.CertificateStatusIssued)},
+				{summary(testCertArn, testCertDomain, acmTypes.CertificateStatusIssued)}}},
+			wantArn: testCertArn, wantCalls: "grant,list,list"},
+		{name: "pending with its record: reported as ACM gives it",
+			fakes: &fakeHostnames{pages: [][]acmTypes.CertificateSummary{{summary("arn:pending", testCertDomain, acmTypes.CertificateStatusPendingValidation)}},
+				details: map[string]*acmTypes.CertificateDetail{"arn:pending": pendingDetail(true)}},
+			wantReports: wantReport, wantCalls: "grant,list,describe,report certificate"},
+		{name: "pending before ACM shows its record: nothing reported",
+			fakes: &fakeHostnames{pages: [][]acmTypes.CertificateSummary{{summary("arn:pending", testCertDomain, acmTypes.CertificateStatusPendingValidation)}},
+				details: map[string]*acmTypes.CertificateDetail{"arn:pending": pendingDetail(false)}},
+			wantCalls: "grant,list,describe"},
+		{name: "pending since issued",
+			fakes: &fakeHostnames{pages: [][]acmTypes.CertificateSummary{{summary("arn:pending", testCertDomain, acmTypes.CertificateStatusPendingValidation)}},
+				details: map[string]*acmTypes.CertificateDetail{"arn:pending": {Status: acmTypes.CertificateStatusIssued}}},
+			wantArn: "arn:pending", wantCalls: "grant,list,describe"},
+		{name: "none: requested",
+			fakes:       &fakeHostnames{requestArn: "arn:new", details: map[string]*acmTypes.CertificateDetail{"arn:new": pendingDetail(true)}},
+			wantRequest: true, wantReports: wantReport, wantCalls: "grant,list,request,describe,report certificate"},
+		{name: "failed and timed out aren't counted: replaced",
+			fakes: &fakeHostnames{pages: [][]acmTypes.CertificateSummary{{
+				summary("arn:failed", testCertDomain, acmTypes.CertificateStatusFailed),
+				summary("arn:timed-out", testCertDomain, acmTypes.CertificateStatusValidationTimedOut)}},
+				requestArn: "arn:new", details: map[string]*acmTypes.CertificateDetail{"arn:new": pendingDetail(true)}},
+			wantRequest: true, wantReports: wantReport, wantCalls: "grant,list,request,describe,report certificate"},
+		{name: "the request within the hour of a failed one returns it: nothing reported",
+			fakes:       &fakeHostnames{requestArn: "arn:failed", details: map[string]*acmTypes.CertificateDetail{"arn:failed": {Status: acmTypes.CertificateStatusFailed}}},
+			wantRequest: true, wantCalls: "grant,list,request,describe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := tc.fakes
+			if arn := f.hostnames(io.Discard).IssuedCertificate(context.Background(), testCertDomain); arn != tc.wantArn {
+				t.Errorf("arn = %q, want %q", arn, tc.wantArn)
+			}
+			if got := strings.Join(f.callList(), ","); got != tc.wantCalls {
+				t.Errorf("calls = %s, want %s", got, tc.wantCalls)
+			}
+			if tc.wantRequest != (len(f.requested) == 1) || (tc.wantRequest && !reflect.DeepEqual(f.requested[0], wantRequest)) {
+				t.Errorf("requested = %+v", f.requested)
+			}
+			if !reflect.DeepEqual(f.certReports, tc.wantReports) {
+				t.Errorf("certificate reports = %v, want %v", f.certReports, tc.wantReports)
+			}
+		})
+	}
+}
+
+// The ACM policy is granted once per Job, before its first ACM call; a grant
+// that fails is logged and the certificate is still looked for. An ISSUED
+// certificate isn't looked for again.
+func TestPreviewCertificateGrant(t *testing.T) {
+	for _, grantErr := range []error{nil, errors.New("iam: AccessDenied")} {
+		f := &fakeHostnames{grantErr: grantErr, pages: [][]acmTypes.CertificateSummary{{summary("arn:pending", testCertDomain, acmTypes.CertificateStatusPendingValidation)}},
+			details: map[string]*acmTypes.CertificateDetail{"arn:pending": pendingDetail(false)}}
+		var logs syncBuffer
+		h := f.hostnames(&logs)
+		h.IssuedCertificate(context.Background(), testCertDomain)
+		f.details["arn:pending"] = &acmTypes.CertificateDetail{Status: acmTypes.CertificateStatusIssued}
+		if arn := h.IssuedCertificate(context.Background(), testCertDomain); arn != "arn:pending" {
+			t.Errorf("grant error %v: arn = %q", grantErr, arn)
+		}
+		h.IssuedCertificate(context.Background(), testCertDomain)
+		if got := strings.Join(f.callList(), ","); got != "grant,list,describe,list,describe" {
+			t.Errorf("grant error %v: calls = %s", grantErr, got)
+		}
+		if logged := strings.Contains(logs.String(), "could not grant this runner the ACM permissions"); logged != (grantErr != nil) {
+			t.Errorf("grant error %v: log = %q", grantErr, logs.String())
+		}
+	}
+}
+
+// Without a hostname or a certificate domain on record nothing is asked of
+// IAM, ACM or deployment-server; with both and an ISSUED certificate the
+// preview uses its hostname.
+func TestChoosePreviewHostname(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing PreviewState
+		want     *PreviewHostname
+	}{
+		{name: "no hostname", existing: PreviewState{CertificateDomain: testCertDomain}},
+		{name: "no certificate domain", existing: PreviewState{Hostname: testHostname}},
+		{name: "both", existing: PreviewState{Hostname: testHostname, CertificateDomain: testCertDomain}, want: &PreviewHostname{Hostname: testHostname, CertificateArn: testCertArn}},
+	} {
+		f := issuedFakes()
+		got := f.hostnames(io.Discard).Choose(context.Background(), tc.existing)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: got %+v, want %+v", tc.name, got, tc.want)
+		}
+		if tc.want == nil && len(f.callList()) != 0 {
+			t.Errorf("%s: calls = %v, want none", tc.name, f.callList())
+		}
+	}
+	if (*PreviewHostnames)(nil).Choose(context.Background(), PreviewState{Hostname: testHostname, CertificateDomain: testCertDomain}) != nil {
+		t.Error("no hostnames chose one")
+	}
+}
+
+// The hostname is reported with the distribution's bare domain, and nothing
+// reaches the hostname before its record is written; then it is probed until
+// it answers, for at most the limit.
+func TestActivatePreviewHostname(t *testing.T) {
+	fastHostnameProbes(t, 50*time.Millisecond)
+	for _, tc := range []struct {
+		name        string
+		fakes       *fakeHostnames
+		want        HostnameResult
+		wantErr     string
+		wantCalls   string
+		wantAtLeast int // probes
+	}{
+		{name: "answers on the third probe", fakes: &fakeHostnames{written: true, answerAfter: 2},
+			want: HostnameResult{Written: true, Answered: true}, wantCalls: "report hostname,probe,probe,probe"},
+		{name: "not written: never probed", fakes: &fakeHostnames{written: false},
+			wantErr: "deployment-server didn't write its DNS record", wantCalls: "report hostname"},
+		{name: "report failed: never probed", fakes: &fakeHostnames{reportErr: errors.New("i/o timeout")},
+			wantErr: "i/o timeout", wantCalls: "report hostname"},
+		{name: "never answers", fakes: &fakeHostnames{written: true, answerAfter: -1},
+			want: HostnameResult{Written: true}, wantErr: "https://" + testHostname + " did not answer within 10 minutes", wantAtLeast: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := tc.fakes
+			var logs syncBuffer
+			h := f.hostnames(&logs)
+			got := h.Activate(context.Background(), "p1", testHostname, "D1A2.CloudFront.net.")
+			if got.Written != tc.want.Written || got.Answered != tc.want.Answered || (tc.wantErr == "") != (got.Err == nil) ||
+				(got.Err != nil && got.Err.Error() != tc.wantErr && !strings.Contains(got.Err.Error(), tc.wantErr)) {
+				t.Errorf("result = %+v, want %+v and error %q", got, tc.want, tc.wantErr)
+			}
+			if want := []string{"p1|" + testHostname + "|d1a2.cloudfront.net"}; !reflect.DeepEqual(f.hostReports, want) {
+				t.Errorf("reports = %v, want %v", f.hostReports, want)
+			}
+			calls := f.callList()
+			if tc.wantCalls != "" && strings.Join(calls, ",") != tc.wantCalls {
+				t.Errorf("calls = %v, want %s", calls, tc.wantCalls)
+			}
+			if calls[0] != "report hostname" || f.probes < tc.wantAtLeast {
+				t.Errorf("calls = %v", calls)
+			}
+			if got.Answered {
+				// Answered in this Job: a later deploy doesn't wait again.
+				if again := h.Activate(context.Background(), "p1", testHostname, "d1a2.cloudfront.net"); !again.Answered || len(f.hostReports) != 1 {
+					t.Errorf("again = %+v, reports %v", again, f.hostReports)
+				}
+			}
+		})
+	}
+}
+
+// A round's hostnames are reported together and wait together: no report
+// returns until all three were sent, and two that never answer both give up
+// within one limit, probing at the same time.
+func TestPreviewHostnamePlanActivatesTogether(t *testing.T) {
+	limit := 300 * time.Millisecond
+	fastHostnameProbes(t, limit)
+	var mu sync.Mutex
+	arrived := 0
+	allSent := make(chan struct{})
+	inFlight, maxInFlight := 0, 0
+	h := &PreviewHostnames{
+		ReportHostname: func(previewID, hostname, domain string) (bool, error) {
+			mu.Lock()
+			arrived++
+			if arrived == 3 {
+				close(allSent)
+			}
+			mu.Unlock()
+			select {
+			case <-allSent:
+				return true, nil
+			case <-time.After(5 * time.Second):
+				return false, errors.New("the reports were sent one after another")
+			}
+		},
+		Answers: func(_ context.Context, url string) error {
+			if strings.HasPrefix(url, "https://ok.") {
+				return nil
+			}
+			mu.Lock()
+			inFlight++
+			if inFlight > maxInFlight {
+				maxInFlight = inFlight
+			}
+			mu.Unlock()
+			time.Sleep(20 * time.Millisecond)
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+			return errors.New("no answer")
+		},
+	}
+	plan := NewPreviewHostnamePlan(context.Background(), h)
+	started := time.Now()
+	plan.Start("p1", "ok.x.deploymentpreview.com", "d1.cloudfront.net")
+	plan.Start("p2", "slow-a.x.deploymentpreview.com", "d2.cloudfront.net")
+	plan.Start("p3", "slow-b.x.deploymentpreview.com", "d3.cloudfront.net")
+	plan.Start("p1", "ok.x.deploymentpreview.com", "d1.cloudfront.net") // once per preview
+	if !plan.Pending("p2") || plan.Pending("p4") {
+		t.Error("Pending is wrong")
+	}
+	if _, res, ok := plan.Wait("p1"); !ok || !res.Answered {
+		t.Errorf("p1 = %+v, %v", res, ok)
+	}
+	for _, id := range []string{"p2", "p3"} {
+		hostname, res, ok := plan.Wait(id)
+		if !ok || !res.Written || res.Answered || res.Err == nil || res.Err.Error() != "https://"+hostname+" did not answer within 10 minutes" {
+			t.Errorf("%s = %s %+v, %v", id, hostname, res, ok)
+		}
+	}
+	if elapsed := time.Since(started); elapsed > limit+limit/2 {
+		t.Errorf("the two waits took %s, one after another (limit %s)", elapsed, limit)
+	}
+	if maxInFlight < 2 {
+		t.Errorf("at most %d probe at a time", maxInFlight)
+	}
+	if _, _, ok := plan.Wait("p4"); ok {
+		t.Error("a preview with no activation waited")
+	}
+}
+
+func aliasOf(c *cloudfrontTypes.DistributionConfig) string {
+	if c.Aliases == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("%d:%s", aws.ToInt32(c.Aliases.Quantity), strings.Join(c.Aliases.Items, ","))
+}
+
+func checkViewerCertificate(t *testing.T, what string, c *cloudfrontTypes.DistributionConfig) {
+	t.Helper()
+	want := &cloudfrontTypes.ViewerCertificate{ACMCertificateArn: aws.String(testCertArn), SSLSupportMethod: cloudfrontTypes.SSLSupportMethodSniOnly,
+		MinimumProtocolVersion: cloudfrontTypes.MinimumProtocolVersionTLSv122021}
+	if !reflect.DeepEqual(c.ViewerCertificate, want) {
+		t.Errorf("%s: viewer certificate = %+v", what, c.ViewerCertificate)
+	}
+	if c.IsIPV6Enabled != nil {
+		t.Errorf("%s: IPv6 changed to %v", what, *c.IsIPV6Enabled)
+	}
+}
+
+var testAlias = &PreviewHostname{Hostname: testHostname, CertificateArn: testCertArn}
+
+// A static site's new distribution is created serving its hostname; CloudFront
+// refusing that (CNAMEAlreadyExists) creates it without.
+func TestStaticPreviewDistributionCreatedWithItsAlias(t *testing.T) {
+	in := StaticPreviewDeployInput{OrgID: "o", PreviewID: "p1", Region: "us-east-1", IsSPA: true, Alias: testAlias}
+	fake := &fakeCloudfront{}
+	_, aliased, err := deployAliasedPreviewDistribution(fake, in, aws.String("o-p1.s3.amazonaws.com"), io.Discard)
+	if err != nil || !aliased {
+		t.Fatalf("aliased %v, err %v", aliased, err)
+	}
+	if got := aliasOf(fake.createdDist); got != "1:"+testHostname {
+		t.Errorf("aliases = %s", got)
+	}
+	checkViewerCertificate(t, "created", fake.createdDist)
+
+	fake = &fakeCloudfront{createErrs: []error{&cloudfrontTypes.CNAMEAlreadyExists{Message: aws.String("taken")}}}
+	var logs syncBuffer
+	dist, aliased, err := deployAliasedPreviewDistribution(fake, in, aws.String("o-p1.s3.amazonaws.com"), &logs)
+	if err != nil || aliased || dist == nil {
+		t.Fatalf("CNAMEAlreadyExists: dist %v, aliased %v, err %v", dist, aliased, err)
+	}
+	if fake.distCreates != 2 || fake.createdDist.Aliases != nil || fake.createdDist.ViewerCertificate != nil {
+		t.Errorf("creates %d, last aliases %s, certificate %+v", fake.distCreates, aliasOf(fake.createdDist), fake.createdDist.ViewerCertificate)
+	}
+	if !strings.Contains(logs.String(), "creating it at its cloudfront.net domain only") {
+		t.Errorf("logs = %q", logs.String())
+	}
+}
+
+// A reused static-site distribution gets the hostname beside any alias it has;
+// with no hostname its aliases are never removed; a refused update falls back
+// to the routing alone.
+func TestStaticPreviewDistributionReconcileAlias(t *testing.T) {
+	withAliases := func(items ...string) *cloudfrontTypes.DistributionConfig {
+		c := distConfig(nil, spaErrorResponses())
+		c.Aliases = &cloudfrontTypes.Aliases{Quantity: aws.Int32(int32(len(items))), Items: items}
+		return c
+	}
+	in := StaticPreviewDeployInput{PreviewID: "p1", ExistingDistID: "E1", IsSPA: true, Alias: testAlias}
+
+	fake := &fakeCloudfront{distETag: "etag-7", distConfig: withAliases("old.example.com")}
+	_, aliased, err := deployAliasedPreviewDistribution(fake, in, nil, io.Discard)
+	if err != nil || !aliased || len(fake.updates) != 1 {
+		t.Fatalf("aliased %v, err %v, updates %d", aliased, err, len(fake.updates))
+	}
+	if got := aliasOf(fake.updates[0].DistributionConfig); got != "2:old.example.com,"+testHostname {
+		t.Errorf("aliases = %s", got)
+	}
+	checkViewerCertificate(t, "reconciled", fake.updates[0].DistributionConfig)
+
+	// Already serving it: nothing to update, still aliased.
+	fake = &fakeCloudfront{distConfig: withAliases(testHostname)}
+	fake.distConfig.ViewerCertificate = &cloudfrontTypes.ViewerCertificate{ACMCertificateArn: aws.String(testCertArn),
+		SSLSupportMethod: cloudfrontTypes.SSLSupportMethodSniOnly, MinimumProtocolVersion: cloudfrontTypes.MinimumProtocolVersionTLSv122021}
+	if _, aliased, err := deployAliasedPreviewDistribution(fake, in, nil, io.Discard); err != nil || !aliased || len(fake.updates) != 0 {
+		t.Errorf("already aliased: aliased %v, err %v, updates %d", aliased, err, len(fake.updates))
+	}
+
+	// No hostname this time: the alias stays.
+	fake = &fakeCloudfront{distConfig: withAliases(testHostname)}
+	fake.distConfig.CustomErrorResponses = nil
+	noAlias := in
+	noAlias.Alias = nil
+	if _, aliased, err := deployAliasedPreviewDistribution(fake, noAlias, nil, io.Discard); err != nil || aliased || len(fake.updates) != 1 ||
+		aliasOf(fake.updates[0].DistributionConfig) != "1:"+testHostname {
+		t.Errorf("no hostname: aliased %v, err %v, updates %+v", aliased, err, fake.updates)
+	}
+
+	// Refused: the routing still updated, without the alias.
+	fake = &fakeCloudfront{distConfig: distConfig(nil, nil), updateErrs: []error{&cloudfrontTypes.CNAMEAlreadyExists{Message: aws.String("taken")}}}
+	_, aliased, err = deployAliasedPreviewDistribution(fake, in, nil, io.Discard)
+	if err != nil || aliased || len(fake.updates) != 2 || !hasSPAResponses(fake.updates[1].DistributionConfig) {
+		t.Errorf("refused: aliased %v, err %v, updates %d", aliased, err, len(fake.updates))
+	}
+}
+
+// A backend's new distribution is created serving its hostname (or without,
+// when CloudFront refuses); a reused one gets it beside the aliases it has.
+func TestWebPreviewDistributionAlias(t *testing.T) {
+	target := webPreviewTarget{previewID: "p1", loadBalancerDNS: "alb-x.elb.amazonaws.com", alias: testAlias}
+	t.Run("created", func(t *testing.T) {
+		cf := &fakeWebCloudFront{}
+		deps := webDeps(t, &fakeWebStore{}, cf, nil)
+		d, err := ensureWebPreviewDistribution(context.Background(), deps, target, io.Discard)
+		if err != nil || !d.aliased || len(cf.creates) != 1 || aliasOf(cf.creates[0].DistributionConfig) != "1:"+testHostname {
+			t.Fatalf("d %+v, err %v, creates %d", d, err, len(cf.creates))
+		}
+		checkViewerCertificate(t, "created", cf.creates[0].DistributionConfig)
+	})
+	t.Run("CNAMEAlreadyExists", func(t *testing.T) {
+		cf := &fakeWebCloudFront{createErrs: []error{&cloudfrontTypes.CNAMEAlreadyExists{Message: aws.String("taken")}}}
+		deps := webDeps(t, &fakeWebStore{}, cf, nil)
+		d, err := ensureWebPreviewDistribution(context.Background(), deps, target, io.Discard)
+		if err != nil || d.aliased || d.domain != "d123.cloudfront.net" || len(cf.creates) != 2 || cf.creates[1].DistributionConfig.Aliases != nil {
+			t.Errorf("d %+v, err %v, creates %d", d, err, len(cf.creates))
+		}
+	})
+	t.Run("reused", func(t *testing.T) {
+		cf := &fakeWebCloudFront{config: &cloudfrontTypes.DistributionConfig{Aliases: &cloudfrontTypes.Aliases{Quantity: aws.Int32(1), Items: []string{"old.example.com"}}}}
+		deps := webDeps(t, &fakeWebStore{}, cf, nil)
+		reused := target
+		reused.existing = PreviewState{CloudFrontDistributionID: "E9", CloudFrontDomainName: "d9.cloudfront.net"}
+		d, err := ensureWebPreviewDistribution(context.Background(), deps, reused, io.Discard)
+		if err != nil || !d.aliased || d.domain != "d9.cloudfront.net" || len(cf.updates) != 1 || len(cf.creates) != 0 {
+			t.Fatalf("d %+v, err %v, updates %d", d, err, len(cf.updates))
+		}
+		u := cf.updates[0]
+		if aws.ToString(u.Id) != "E9" || aws.ToString(u.IfMatch) != "etag-E9" || aliasOf(u.DistributionConfig) != "2:old.example.com,"+testHostname {
+			t.Errorf("update = %s %s %s", aws.ToString(u.Id), aws.ToString(u.IfMatch), aliasOf(u.DistributionConfig))
+		}
+		checkViewerCertificate(t, "reused", u.DistributionConfig)
+
+		// Already serving it: no update.
+		cf.updates = nil
+		if d, err := ensureWebPreviewDistribution(context.Background(), deps, reused, io.Discard); err != nil || !d.aliased || len(cf.updates) != 0 {
+			t.Errorf("again: d %+v, err %v, updates %d", d, err, len(cf.updates))
+		}
+		// Refused: logged, the distribution kept as it is.
+		cf.config, cf.updateErr = &cloudfrontTypes.DistributionConfig{}, &cloudfrontTypes.CNAMEAlreadyExists{Message: aws.String("taken")}
+		var logs syncBuffer
+		if d, err := ensureWebPreviewDistribution(context.Background(), deps, reused, &logs); err != nil || d.aliased || d.domain != "d9.cloudfront.net" {
+			t.Errorf("refused: d %+v, err %v", d, err)
+		}
+		if !strings.Contains(logs.String(), "it keeps its cloudfront.net domain") {
+			t.Errorf("logs = %q", logs.String())
+		}
+	})
+}
+
+// The backend tool's preview is served at its hostname once it answers, at
+// its cloudfront.net URL otherwise; the verify tools accept both hosts.
+// Without a hostname on record nothing is asked of IAM, ACM or
+// deployment-server.
+func TestWebServicePreviewServedAtItsHostname(t *testing.T) {
+	fastHostnameProbes(t, 20*time.Millisecond)
+	const hostURL = "https://" + testHostname
+	for _, tc := range []struct {
+		name      string
+		existing  PreviewState
+		written   bool
+		answer    int
+		wantURL   string
+		wantHosts string
+		wantCalls string
+	}{
+		{name: "answers", existing: PreviewState{Hostname: testHostname, CertificateDomain: testCertDomain}, written: true,
+			wantURL: hostURL, wantHosts: "d123.cloudfront.net," + testHostname, wantCalls: "grant,list,report hostname,probe"},
+		{name: "not written", existing: PreviewState{Hostname: testHostname, CertificateDomain: testCertDomain},
+			wantURL: "https://d123.cloudfront.net", wantHosts: "d123.cloudfront.net", wantCalls: "grant,list,report hostname"},
+		{name: "never answers: falls back", existing: PreviewState{Hostname: testHostname, CertificateDomain: testCertDomain}, written: true, answer: -1,
+			wantURL: "https://d123.cloudfront.net", wantHosts: "d123.cloudfront.net"},
+		{name: "no hostname", existing: PreviewState{CertificateDomain: testCertDomain},
+			wantURL: "https://d123.cloudfront.net", wantHosts: "d123.cloudfront.net", wantCalls: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := issuedFakes()
+			f.written, f.answerAfter = tc.written, tc.answer
+			cf := &fakeWebCloudFront{}
+			deps := webDeps(t, &fakeWebStore{existing: tc.existing}, cf, func(context.Context, WebServicePreviewDeployInput) (WebServicePreviewDeployOutput, error) {
+				return WebServicePreviewDeployOutput{LoadBalancerDNS: "alb-x.elb.amazonaws.com"}, nil
+			})
+			deps.Hostnames = f.hostnames(io.Discard)
+			d, err := DeployWebServicePreview(context.Background(), deps, "1-acme/api")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.URL != tc.wantURL || d.HealthURL != tc.wantURL+"/healthz" {
+				t.Errorf("URL %s, health %s; want %s", d.URL, d.HealthURL, tc.wantURL)
+			}
+			if hosts := strings.Join(deps.Record.Hosts(), ","); hosts != tc.wantHosts {
+				t.Errorf("record hosts = %s, want %s", hosts, tc.wantHosts)
+			}
+			if got := strings.Join(f.callList(), ","); tc.wantCalls != "" || tc.existing.Hostname == "" {
+				if got != tc.wantCalls {
+					t.Errorf("calls = %s, want %s", got, tc.wantCalls)
+				}
+			}
+			if aliased := cf.creates[0].DistributionConfig.Aliases != nil; aliased != (tc.existing.Hostname != "") {
+				t.Errorf("distribution aliased = %v", aliased)
+			}
+		})
+	}
+}
+
+// The agent's own static-site preview is served at its hostname once it
+// answers (deployPreviewDirectory), with both hosts recorded.
+func TestStaticSitePreviewServedAtItsHostname(t *testing.T) {
+	cloud := installFakeStaticCloud(t)
+	deployStaticPreview = func(in StaticPreviewDeployInput, _ io.Writer) (StaticPreviewDeployResult, error) {
+		cloud.deploys = append(cloud.deploys, in)
+		return StaticPreviewDeployResult{DistributionID: "E2", DomainName: "d2.cloudfront.net", Aliased: in.Alias != nil,
+			UploadedKeys: []string{"assets/app.js", "index.html"}}, nil
+	}
+	f := issuedFakes()
+	store := &fakeWebStore{existing: PreviewState{Hostname: testHostname, CertificateDomain: testCertDomain}}
+	var builds [][]string
+	deps := stackSiteDeps(t, store, task_previews.StaticSiteBuildSettingsReplyV1{}, &builds)
+	deps.Record = NewPreviewRecord(nil, io.Discard)
+	deps.Hostnames = f.hostnames(io.Discard)
+	out, err := deployPreviewDirectory(context.Background(), deps, "web", t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.URL != "https://"+testHostname || !reflect.DeepEqual(cloud.deploys[0].Alias, testAlias) {
+		t.Errorf("URL %s, alias %+v", out.URL, cloud.deploys[0].Alias)
+	}
+	if hosts := strings.Join(deps.Record.Hosts(), ","); hosts != "d2.cloudfront.net,"+testHostname {
+		t.Errorf("record hosts = %s", hosts)
+	}
+	if want := []string{"64f0c0ffee0123456789abcd|" + testHostname + "|d2.cloudfront.net"}; !reflect.DeepEqual(f.hostReports, want) {
+		t.Errorf("reports = %v", f.hostReports)
+	}
+	// The fresh distribution's probe guards the hostname URL the tool returned
+	// too, and serving it under either name satisfies both.
+	probe, token := deps.Record.pendingProbe(testHostname)
+	if probe != "assets/app.js" {
+		t.Fatalf("hostname probe = %q, want assets/app.js", probe)
+	}
+	deps.Record.probeServed(testHostname, token)
+	if got, _ := deps.Record.pendingProbe("d2.cloudfront.net"); got != "" {
+		t.Errorf("cloudfront probe still pending: %q", got)
+	}
+}
+
+// Every EnsurePreview names the production deployment the preview is built
+// like: a QA stack site's and a backend's, never the agent's own static site,
+// a detected site or the preview database.
+func TestEnsurePreviewProductionServiceName(t *testing.T) {
+	installFakeStaticCloud(t)
+	ctx := context.Background()
+	siteCase := func(t *testing.T, detected bool, run func(deps DeployStaticSitePreviewDeps, plan StaticSitePreviewPlan) error) []string {
+		store := &fakeWebStore{}
+		var builds [][]string
+		deps := stackSiteDeps(t, store, task_previews.StaticSiteBuildSettingsReplyV1{}, &builds)
+		deps.Record = NewPreviewRecord(nil, io.Discard)
+		if detected {
+			deps.BuildSettings = func(string) (task_previews.StaticSiteBuildSettingsReplyV1, error) {
+				return task_previews.StaticSiteBuildSettingsReplyV1{}, nil
+			}
+			deps.DetectSite = func(string) (DetectedSite, string, bool) {
+				return DetectedSite{Framework: "Vite", BuildCommand: "npm run build", PublishDirectory: "dist"}, "", true
+			}
+		}
+		plan, err := PlanStaticSitePreview(deps, "0-acme/web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := run(deps, plan); err != nil {
+			t.Fatal(err)
+		}
+		return store.production
+	}
+	for _, tc := range []struct {
+		name     string
+		detected bool
+		run      func(deps DeployStaticSitePreviewDeps, plan StaticSitePreviewPlan) error
+		want     string
+	}{
+		{name: "QA site reserved", run: func(deps DeployStaticSitePreviewDeps, plan StaticSitePreviewPlan) error {
+			_, err := ReserveStaticSitePreview(ctx, deps, plan)
+			return err
+		}, want: "web"},
+		{name: "QA site deployed", run: func(deps DeployStaticSitePreviewDeps, plan StaticSitePreviewPlan) error {
+			_, err := DeployStaticSitePreviewWith(ctx, deps, plan, nil)
+			return err
+		}, want: "web"},
+		{name: "QA site ensured", run: func(deps DeployStaticSitePreviewDeps, plan StaticSitePreviewPlan) error {
+			_, _, err := EnsureStaticSitePreview(ctx, deps, plan)
+			return err
+		}, want: "web"},
+		{name: "detected QA site", detected: true, run: func(deps DeployStaticSitePreviewDeps, plan StaticSitePreviewPlan) error {
+			_, err := DeployStaticSitePreviewWith(ctx, deps, plan, nil)
+			return err
+		}, want: ""},
+		{name: "the agent's own static site", run: func(deps DeployStaticSitePreviewDeps, plan StaticSitePreviewPlan) error {
+			_, err := runRunnerBuiltPreview(ctx, deps, plan.plan)
+			return err
+		}, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := siteCase(t, tc.detected, tc.run)
+			if len(got) == 0 {
+				t.Fatal("no EnsurePreview")
+			}
+			for _, name := range got {
+				if name != tc.want {
+					t.Errorf("production service names = %q, want %q", got, tc.want)
+				}
+			}
+		})
+	}
+	t.Run("backend and its database", func(t *testing.T) {
+		store, databases := &fakeWebStore{}, &fakeWebStore{}
+		deps := webDeps(t, store, &fakeWebCloudFront{}, func(context.Context, WebServicePreviewDeployInput) (WebServicePreviewDeployOutput, error) {
+			return WebServicePreviewDeployOutput{LoadBalancerDNS: "alb-x.elb.amazonaws.com"}, nil
+		})
+		deps.DatabaseStore = databases
+		service := webService("api", "us-east-1", "services/api")
+		service.PreviewDatabase = &task_previews.PreviewDatabaseV1{Mode: task_previews.PreviewDatabaseModeUse, Engine: "postgres", Version: "16", Variables: []string{"DATABASE_URL"}}
+		deps.Settings = func(string) (task_previews.WebServicePreviewSettingsReplyV1, error) { return readyReply(service), nil }
+		plan, err := PlanWebServicePreview(deps, "1-acme/api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := EnsureWebServicePreview(ctx, deps, plan); err != nil {
+			t.Fatal(err)
+		}
+		builds := newPreviewBuildsPending("deploying", webPreviewDeployingMessage)
+		defer builds.stop()
+		if _, err := handleDeployWebServicePreview(ctx, deps, builds, json.RawMessage(`{"repository":"1-acme/api"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(store.production, []string{"api", "api"}) || !reflect.DeepEqual(databases.production, []string{""}) {
+			t.Errorf("backend %q, database %q", store.production, databases.production)
+		}
+	})
+}

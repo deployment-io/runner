@@ -13,10 +13,13 @@ import (
 // the ids the runner deploys into. Idempotent — safe to call on every deploy. The
 // runner's identity (cloud account, region, arch, os) is sent the same way as the
 // job poll so the server pins the ephemeral env to this runner. serviceType is a
-// task_previews.ServiceType* token. The reply carries the preview's id, its
-// persisted CloudFront distribution and, for a web service, its name and the AWS
-// resources a prior deploy persisted.
-func (r *RunnerClient) EnsureTaskPreview(organizationID, taskID, serviceName, serviceType string) (task_previews.EnsureTaskPreviewReplyV1, error) {
+// task_previews.ServiceType* token; productionServiceName is the production
+// deployment the preview is built like ("" for none), which deployment-server
+// names the preview's hostname after. The reply carries the preview's id, its
+// persisted CloudFront distribution, the hostname deployment-server assigned it
+// (if any) and, for a web service, its name and the AWS resources a prior deploy
+// persisted.
+func (r *RunnerClient) EnsureTaskPreview(organizationID, taskID, serviceName, serviceType, productionServiceName string) (task_previews.EnsureTaskPreviewReplyV1, error) {
 	if !r.isConnected {
 		return task_previews.EnsureTaskPreviewReplyV1{}, ErrConnection
 	}
@@ -30,6 +33,7 @@ func (r *RunnerClient) EnsureTaskPreview(organizationID, taskID, serviceName, se
 	args.GoOS = runtime.GOOS
 	args.ServiceName = serviceName
 	args.ServiceType = serviceType
+	args.ProductionServiceName = productionServiceName
 	var reply task_previews.EnsureTaskPreviewReplyV1
 	if err := r.c.Call("TaskPreviews.EnsureV1", args, &reply); err != nil {
 		return task_previews.EnsureTaskPreviewReplyV1{}, err
@@ -230,4 +234,61 @@ func (r *RunnerClient) SaveTestUsers(organizationID string, args task_previews.S
 		return task_previews.SaveTestUsersReplyV1{}, err
 	}
 	return reply, nil
+}
+
+// ReportPreviewCertificate sends deployment-server the DNS validation record of
+// the organization's preview certificate (TaskPreviews.ReportPreviewCertificateV1),
+// which it writes. The caller has validated args. Like SaveTestUsers, the call
+// runs over its own connection whose deadline is timeout from now.
+func (r *RunnerClient) ReportPreviewCertificate(organizationID string, args task_previews.ReportPreviewCertificateArgsV1, timeout time.Duration) (task_previews.ReportPreviewCertificateReplyV1, error) {
+	var reply task_previews.ReportPreviewCertificateReplyV1
+	c, err := r.dialWithin(timeout)
+	if err != nil {
+		return reply, err
+	}
+	defer c.Close()
+	args.OrganizationID = r.GetComputedOrganizationID(organizationID)
+	args.Token = r.token
+	if err := c.Call("TaskPreviews.ReportPreviewCertificateV1", args, &reply); err != nil {
+		return task_previews.ReportPreviewCertificateReplyV1{}, err
+	}
+	return reply, nil
+}
+
+// ReportPreviewHostname sends deployment-server a preview's hostname and the
+// domain of the CloudFront distribution that serves it
+// (TaskPreviews.ReportPreviewHostnameV1). deployment-server writes the
+// hostname's DNS record and replies once it is live, so the call can be
+// silent for minutes: timeout bounds it. The caller has validated args.
+func (r *RunnerClient) ReportPreviewHostname(organizationID string, args task_previews.ReportPreviewHostnameArgsV1, timeout time.Duration) (task_previews.ReportPreviewHostnameReplyV1, error) {
+	var reply task_previews.ReportPreviewHostnameReplyV1
+	c, err := r.dialWithin(timeout)
+	if err != nil {
+		return reply, err
+	}
+	defer c.Close()
+	args.OrganizationID = r.GetComputedOrganizationID(organizationID)
+	args.Token = r.token
+	if err := c.Call("TaskPreviews.ReportPreviewHostnameV1", args, &reply); err != nil {
+		return task_previews.ReportPreviewHostnameReplyV1{}, err
+	}
+	return reply, nil
+}
+
+// dialWithin is an RPC client over a connection of its own whose deadline is
+// timeout from now.
+func (r *RunnerClient) dialWithin(timeout time.Duration) (*rpc.Client, error) {
+	if !r.isConnected || r.dial == nil {
+		return nil, ErrConnection
+	}
+	deadline := time.Now().Add(timeout)
+	conn, err := r.dial(timeout)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return rpc.NewClient(conn), nil
 }

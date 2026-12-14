@@ -21,6 +21,26 @@ type fakeTaskPreviews struct {
 	gotTestUsers chan task_previews.SaveTestUsersArgsV1
 	// stallTestUsers, when set, holds SaveTestUsersV1 until it's closed.
 	stallTestUsers chan struct{}
+
+	gotCertificate chan task_previews.ReportPreviewCertificateArgsV1
+	gotHostname    chan task_previews.ReportPreviewHostnameArgsV1
+	// stallHostname, when set, holds ReportPreviewHostnameV1 until it's closed.
+	stallHostname chan struct{}
+}
+
+func (f *fakeTaskPreviews) ReportPreviewCertificateV1(args *task_previews.ReportPreviewCertificateArgsV1, reply *task_previews.ReportPreviewCertificateReplyV1) error {
+	f.gotCertificate <- *args
+	reply.Written = true
+	return nil
+}
+
+func (f *fakeTaskPreviews) ReportPreviewHostnameV1(args *task_previews.ReportPreviewHostnameArgsV1, reply *task_previews.ReportPreviewHostnameReplyV1) error {
+	if f.stallHostname != nil {
+		<-f.stallHostname
+	}
+	f.gotHostname <- *args
+	reply.Written = true
+	return nil
 }
 
 func (f *fakeTaskPreviews) SaveTestUsersV1(args *task_previews.SaveTestUsersArgsV1, reply *task_previews.SaveTestUsersReplyV1) error {
@@ -163,6 +183,56 @@ func TestSaveTestUsersCallsTheMethodOnItsOwnConnection(t *testing.T) {
 		t.Error("a stalled call succeeded")
 	}
 	if _, err := (&RunnerClient{}).SaveTestUsers("org", args, time.Second); err != ErrConnection {
+		t.Errorf("disconnected: err = %v, want ErrConnection", err)
+	}
+}
+
+// The two preview hostname reports call their methods on their own
+// connections with the runner's token and return Written; a hostname report
+// that isn't answered within its timeout fails.
+func TestPreviewHostnameReportsCallTheirMethods(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	f := &fakeTaskPreviews{gotCertificate: make(chan task_previews.ReportPreviewCertificateArgsV1, 1), gotHostname: make(chan task_previews.ReportPreviewHostnameArgsV1, 1)}
+	srv := rpc.NewServer()
+	if err := srv.RegisterName("TaskPreviews", f); err != nil {
+		t.Fatal(err)
+	}
+	go srv.Accept(listener)
+	r := &RunnerClient{isConnected: true, token: "tok", dial: dialerFor(Options{Service: listener.Addr().String()})}
+
+	cert := task_previews.ReportPreviewCertificateArgsV1{TaskID: "task", JobID: "job", CertificateDomain: "*.o.deploymentpreview.com",
+		ValidationName: "_a.o.deploymentpreview.com.", ValidationValue: "_b.acm-validations.aws."}
+	if reply, err := r.ReportPreviewCertificate("org", cert, 5*time.Second); err != nil || !reply.Written {
+		t.Fatalf("certificate: %+v, %v", reply, err)
+	}
+	got := <-f.gotCertificate
+	want := cert
+	want.Token, want.OrganizationID = "tok", "org"
+	if got != want {
+		t.Errorf("certificate args = %+v", got)
+	}
+
+	host := task_previews.ReportPreviewHostnameArgsV1{TaskID: "task", JobID: "job", PreviewID: "p1", Hostname: "api-t.o.deploymentpreview.com", DistributionDomain: "d1.cloudfront.net"}
+	if reply, err := r.ReportPreviewHostname("org", host, 5*time.Second); err != nil || !reply.Written {
+		t.Fatalf("hostname: %+v, %v", reply, err)
+	}
+	gotHost := <-f.gotHostname
+	wantHost := host
+	wantHost.Token, wantHost.OrganizationID = "tok", "org"
+	if gotHost != wantHost {
+		t.Errorf("hostname args = %+v", gotHost)
+	}
+
+	f.stallHostname = make(chan struct{})
+	defer close(f.stallHostname)
+	if _, err := r.ReportPreviewHostname("org", host, 100*time.Millisecond); err == nil {
+		t.Error("a stalled hostname report succeeded")
+	}
+	if _, err := (&RunnerClient{}).ReportPreviewCertificate("org", cert, time.Second); err != ErrConnection {
 		t.Errorf("disconnected: err = %v, want ErrConnection", err)
 	}
 }

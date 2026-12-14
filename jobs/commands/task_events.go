@@ -450,8 +450,8 @@ type previewFactsStore struct {
 	facts *previewDeployFacts
 }
 
-func (s previewFactsStore) EnsurePreview(serviceName string) (string, agenttools.PreviewState, error) {
-	id, existing, err := s.PreviewStore.EnsurePreview(serviceName)
+func (s previewFactsStore) EnsurePreview(serviceName, productionServiceName string) (string, agenttools.PreviewState, error) {
+	id, existing, err := s.PreviewStore.EnsurePreview(serviceName, productionServiceName)
 	if err == nil && id != "" {
 		s.facts.mu.Lock()
 		s.facts.previewID = id
