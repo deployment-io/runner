@@ -955,7 +955,7 @@ func TestABackendPreviewDeployEventNamesItsPreview(t *testing.T) {
 					return agenttools.WebServicePreviewDeployOutput{}, nil
 				}})
 			if tc.ensured != "" {
-				deps.Store.EnsurePreview("api")
+				deps.Store.EnsurePreview("api", "")
 			}
 			if tc.input != "" {
 				deps.Deploy(context.Background(), agenttools.WebServicePreviewDeployInput{PreviewID: tc.input})
@@ -972,7 +972,7 @@ func TestABackendPreviewDeployEventNamesItsPreview(t *testing.T) {
 // fakeEnsuredStore returns its id for every service.
 type fakeEnsuredStore string
 
-func (s fakeEnsuredStore) EnsurePreview(string) (string, agenttools.PreviewState, error) {
+func (s fakeEnsuredStore) EnsurePreview(string, string) (string, agenttools.PreviewState, error) {
 	return string(s), agenttools.PreviewState{}, nil
 }
 
@@ -1160,7 +1160,7 @@ func TestQAStackRoundSendsAnEventPerPreview(t *testing.T) {
 	}
 	deployBackend := stage.stackOps.deployBackend
 	stage.stackOps.deployBackend = func(ctx context.Context, deps agenttools.DeployWebServicePreviewDeps, p agenttools.WebServicePreviewPlan, vars map[string]string) (agenttools.WebServicePreviewDeployed, error) {
-		deps.Store.EnsurePreview(p.Repository)
+		deps.Store.EnsurePreview(p.Repository, "")
 		return deployBackend(ctx, deps, p, vars)
 	}
 	jobs.SetParameterValue(stage.parameters, parameters_enums.JobID, "job-stack")

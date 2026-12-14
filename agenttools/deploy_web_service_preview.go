@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudfront"
 	"github.com/deployment-io/deployment-runner-kit/task_previews"
 	"github.com/deployment-io/deployment-runner-kit/tasks"
@@ -101,6 +102,12 @@ type DeployWebServicePreviewDeps struct {
 	// passwords, so it never logs them, and it can't fail the deploy. Nil: not
 	// saved.
 	SaveTestUsers func(previewID string, users []PreviewTestUser)
+
+	// Hostnames and HostnamePlan serve the previews at their hostnames, as
+	// DeployStaticSitePreviewDeps' do; nil Hostnames keeps every preview at its
+	// cloudfront.net URL.
+	Hostnames    *PreviewHostnames
+	HostnamePlan *PreviewHostnamePlan
 }
 
 // WebPreviewDistributions are the CloudFront distributions created by the deploys
@@ -548,7 +555,7 @@ func webServiceRoots(services []task_previews.WebServicePreviewSettingsV1) strin
 // checkout) and puts a CloudFront
 // distribution in front of it on the first deploy, removing the copy in every case.
 func runWebServicePreview(ctx context.Context, deps DeployWebServicePreviewDeps, p webServicePreviewPlan) (WebServicePreviewDeployed, error) {
-	previewID, existing, err := ensurePreview(ctx, deps.Store, p.serviceName)
+	previewID, existing, err := ensurePreview(ctx, deps.Store, p.serviceName, p.service.DeploymentName)
 	if err != nil {
 		return WebServicePreviewDeployed{}, fmt.Errorf("ensure preview record: %w", err)
 	}
@@ -579,6 +586,8 @@ func saveTestUsers(deps DeployWebServicePreviewDeps, previewID string, seed Prev
 // preview previewID, which has existing on record.
 func deployWebServicePreviewAs(ctx context.Context, deps DeployWebServicePreviewDeps, p webServicePreviewPlan, previewID string, existing PreviewState) (WebServicePreviewDeployed, error) {
 	existing = deps.Distributions.fill(previewID, existing)
+	serving := previewServing{hostnames: deps.Hostnames, plan: deps.HostnamePlan, record: deps.Record}
+	alias := serving.alias(ctx, previewID, existing)
 	var err error
 	var copyDir string
 	if p.checkout != nil {
@@ -645,7 +654,7 @@ func deployWebServicePreviewAs(ctx context.Context, deps DeployWebServicePreview
 		logPreviewDatabaseMigrations(deps.LogsWriter, migrations)
 		databaseResult = newPreviewDatabaseResult(database.PreviewDatabasePlan, migrations)
 	}
-	domain, err := ensureWebPreviewDistribution(ctx, deps, previewID, existing, out.LoadBalancerDNS, logs)
+	dist, err := ensureWebPreviewDistribution(ctx, deps, webPreviewTarget{previewID: previewID, existing: existing, loadBalancerDNS: out.LoadBalancerDNS, alias: alias}, logs)
 	if err != nil {
 		return WebServicePreviewDeployed{}, webPreviewFailureWithDetails(err, databaseResult, tail.Bytes())
 	}
@@ -653,8 +662,12 @@ func deployWebServicePreviewAs(ctx context.Context, deps DeployWebServicePreview
 	testUsers := previewTestUsersSummary(p.service, out.Seed)
 	logPreviewTestUsers(deps.LogsWriter, testUsers)
 
-	previewURL := "https://" + domain
-	deps.Record.AddURL(previewURL)
+	deps.Record.AddURL("https://" + dist.domain)
+	if !dist.aliased {
+		serving.refused(previewID, alias, dist.aliasErr)
+		alias = nil
+	}
+	previewURL := serving.url(ctx, previewID, alias, dist.domain)
 	seedCommand := ""
 	if seed != nil {
 		seedCommand = seed.Command
@@ -758,7 +771,7 @@ func planPreviewDatabase(ctx context.Context, deps DeployWebServicePreviewDeps, 
 		return nil, note, nil
 	}
 	serviceKey := previewDatabaseServiceKey(p.serviceName)
-	previewID, _, err := ensurePreview(ctx, deps.DatabaseStore, serviceKey)
+	previewID, _, err := ensurePreview(ctx, deps.DatabaseStore, serviceKey, "")
 	if err != nil {
 		return nil, "", fmt.Errorf("ensure preview database record: %w", err)
 	}
@@ -773,36 +786,90 @@ func planPreviewDatabase(ctx context.Context, deps DeployWebServicePreviewDeps, 
 	}, "", nil
 }
 
-// ensureWebPreviewDistribution returns the domain of the preview's CloudFront
-// distribution: the existing one, left as it is, or one created in front of the load
-// balancer at loadBalancerDNS and saved on the preview record.
-func ensureWebPreviewDistribution(ctx context.Context, deps DeployWebServicePreviewDeps, previewID string, existing PreviewState, loadBalancerDNS string, logs io.Writer) (string, error) {
+// webPreviewTarget is the distribution a backend preview deploy needs: the
+// preview previewID's, with existing on record, in front of the load balancer
+// at loadBalancerDNS and serving alias (nil: no alias change).
+type webPreviewTarget struct {
+	previewID       string
+	existing        PreviewState
+	loadBalancerDNS string
+	alias           *PreviewHostname
+}
+
+// ensureWebPreviewDistribution returns the preview's CloudFront distribution:
+// the existing one, given t.alias when it is set (else left as it is), or one
+// created in front of the load balancer and saved on the preview record.
+// Failing to give it the alias is logged, and it is returned without.
+func ensureWebPreviewDistribution(ctx context.Context, deps DeployWebServicePreviewDeps, t webPreviewTarget, logs io.Writer) (webPreviewDistribution, error) {
+	existing := t.existing
 	if existing.CloudFrontDistributionID != "" {
 		if existing.CloudFrontDomainName == "" {
-			return "", WebPreviewDeployFailed(fmt.Errorf("the preview's distribution %s has no domain on record", existing.CloudFrontDistributionID))
+			return webPreviewDistribution{}, WebPreviewDeployFailed(fmt.Errorf("the preview's distribution %s has no domain on record", existing.CloudFrontDistributionID))
 		}
 		io.WriteString(logs, fmt.Sprintf("Reusing the preview's CloudFront distribution: %s\n", existing.CloudFrontDistributionID))
-		return existing.CloudFrontDomainName, nil
+		d := webPreviewDistribution{id: existing.CloudFrontDistributionID, arn: existing.CloudFrontDistributionArn, domain: existing.CloudFrontDomainName}
+		if t.alias != nil {
+			d.aliasErr = aliasWebPreviewDistribution(ctx, deps, d.id, t.alias, logs)
+			d.aliased = d.aliasErr == nil
+		}
+		return d, nil
 	}
 	if deps.BuildCloudFront == nil {
-		return "", WebPreviewDeployFailed(errors.New("no CloudFront client"))
+		return webPreviewDistribution{}, WebPreviewDeployFailed(errors.New("no CloudFront client"))
 	}
 	cf, err := deps.BuildCloudFront()
 	if err != nil {
-		return "", WebPreviewDeployFailed(fmt.Errorf("build the CloudFront client: %w", err))
+		return webPreviewDistribution{}, WebPreviewDeployFailed(fmt.Errorf("build the CloudFront client: %w", err))
 	}
-	dist, err := createWebPreviewDistribution(ctx, cf, previewID, loadBalancerDNS, logs)
+	dist, err := createWebPreviewDistribution(ctx, cf, t, logs)
 	if err != nil {
-		return "", WebPreviewDeployFailed(err)
+		return webPreviewDistribution{}, WebPreviewDeployFailed(err)
 	}
 	saved := PreviewState{
 		CloudFrontDistributionID:  dist.id,
 		CloudFrontDistributionArn: dist.arn,
 		CloudFrontDomainName:      dist.domain,
 	}
-	deps.Distributions.remember(previewID, saved)
-	deps.Store.SavePreview(previewID, saved)
-	return dist.domain, nil
+	deps.Distributions.remember(t.previewID, saved)
+	deps.Store.SavePreview(t.previewID, saved)
+	return dist, nil
+}
+
+// aliasWebPreviewDistribution gives the reused distribution id the alias,
+// keeping every alias it has: nil once it serves it, else why not (logged).
+func aliasWebPreviewDistribution(ctx context.Context, deps DeployWebServicePreviewDeps, id string, alias *PreviewHostname, logs io.Writer) error {
+	err := errors.New("no CloudFront client")
+	if deps.BuildCloudFront != nil {
+		var cf WebPreviewCloudFront
+		if cf, err = deps.BuildCloudFront(); err == nil {
+			err = updateDistributionAlias(ctx, cf, id, alias)
+		}
+	}
+	if err != nil {
+		io.WriteString(logs, fmt.Sprintf("Could not give the preview's distribution %s its hostname %s (%s); it keeps its cloudfront.net domain\n", id, alias.Hostname, err))
+		return err
+	}
+	return nil
+}
+
+// updateDistributionAlias gives the distribution id alias (withPreviewAlias),
+// updating it only when that changes its config.
+func updateDistributionAlias(ctx context.Context, cf WebPreviewCloudFront, id string, alias *PreviewHostname) error {
+	got, err := cf.GetDistributionConfig(ctx, &cloudfront.GetDistributionConfigInput{Id: aws.String(id)})
+	if err != nil {
+		return fmt.Errorf("get the distribution's config: %w", err)
+	}
+	if got == nil || got.DistributionConfig == nil {
+		return errors.New("get the distribution's config: no config in the reply")
+	}
+	if !withPreviewAlias(got.DistributionConfig, alias) {
+		return nil
+	}
+	_, err = cf.UpdateDistribution(ctx, &cloudfront.UpdateDistributionInput{Id: aws.String(id), IfMatch: got.ETag, DistributionConfig: got.DistributionConfig})
+	if err != nil {
+		return fmt.Errorf("update the distribution: %w", err)
+	}
+	return nil
 }
 
 // webServiceDeploymentName names the production deployment a preview is built like.
@@ -848,6 +915,8 @@ func lookupWithin[T any](ctx context.Context, lookup func(string) (T, error), cl
 // WebPreviewCloudFront is the part of *cloudfront.Client a backend preview uses.
 type WebPreviewCloudFront interface {
 	CreateDistribution(ctx context.Context, params *cloudfront.CreateDistributionInput, optFns ...func(*cloudfront.Options)) (*cloudfront.CreateDistributionOutput, error)
+	GetDistributionConfig(ctx context.Context, params *cloudfront.GetDistributionConfigInput, optFns ...func(*cloudfront.Options)) (*cloudfront.GetDistributionConfigOutput, error)
+	UpdateDistribution(ctx context.Context, params *cloudfront.UpdateDistributionInput, optFns ...func(*cloudfront.Options)) (*cloudfront.UpdateDistributionOutput, error)
 }
 
 // WritePreviewFiles writes the preview configuration's secret files into dir, as

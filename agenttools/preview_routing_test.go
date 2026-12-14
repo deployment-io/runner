@@ -41,6 +41,12 @@ type fakeCloudfront struct {
 	oacPages     [][]cloudfrontTypes.OriginAccessControlSummary // what ListOriginAccessControls returns, page by page
 	oacLists     int
 
+	// createErrs and updateErrs fail CreateDistribution and UpdateDistribution
+	// in turn; distCreates counts the creates.
+	createErrs  []error
+	updateErrs  []error
+	distCreates int
+
 	distPages [][]cloudfrontTypes.DistributionSummary // what ListDistributions returns, page by page
 	listErr   error                                   // returned by ListDistributions
 	distLists int
@@ -134,6 +140,14 @@ func (f *fakeCloudfront) ListDistributions(_ context.Context, in *cloudfront.Lis
 
 func (f *fakeCloudfront) CreateDistribution(_ context.Context, in *cloudfront.CreateDistributionInput, _ ...func(*cloudfront.Options)) (*cloudfront.CreateDistributionOutput, error) {
 	f.createdDist = in.DistributionConfig
+	f.distCreates++
+	if len(f.createErrs) > 0 {
+		err := f.createErrs[0]
+		f.createErrs = f.createErrs[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &cloudfront.CreateDistributionOutput{Distribution: &cloudfrontTypes.Distribution{Id: aws.String("E1"), ARN: aws.String("arn:dist"), DomainName: aws.String("d1.cloudfront.net")}}, nil
 }
 
@@ -145,12 +159,24 @@ func (f *fakeCloudfront) GetDistribution(_ context.Context, in *cloudfront.GetDi
 	return &cloudfront.GetDistributionOutput{Distribution: &cloudfrontTypes.Distribution{Id: in.Id, ARN: aws.String("arn:" + aws.ToString(in.Id))}}, nil
 }
 
+// GetDistributionConfig returns a copy of distConfig, as CloudFront returns a
+// fresh one each time, deep enough for what the reconciles change.
 func (f *fakeCloudfront) GetDistributionConfig(context.Context, *cloudfront.GetDistributionConfigInput, ...func(*cloudfront.Options)) (*cloudfront.GetDistributionConfigOutput, error) {
-	return &cloudfront.GetDistributionConfigOutput{DistributionConfig: f.distConfig, ETag: aws.String(f.distETag)}, nil
+	c := *f.distConfig
+	if c.DefaultCacheBehavior != nil {
+		b := *c.DefaultCacheBehavior
+		c.DefaultCacheBehavior = &b
+	}
+	return &cloudfront.GetDistributionConfigOutput{DistributionConfig: &c, ETag: aws.String(f.distETag)}, nil
 }
 
 func (f *fakeCloudfront) UpdateDistribution(_ context.Context, in *cloudfront.UpdateDistributionInput, _ ...func(*cloudfront.Options)) (*cloudfront.UpdateDistributionOutput, error) {
 	f.updates = append(f.updates, in)
+	if len(f.updateErrs) > 0 {
+		err := f.updateErrs[0]
+		f.updateErrs = f.updateErrs[1:]
+		return nil, err
+	}
 	return &cloudfront.UpdateDistributionOutput{}, nil
 }
 

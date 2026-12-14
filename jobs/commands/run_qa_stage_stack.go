@@ -18,13 +18,15 @@ import (
 // Before each QA round the runner deploys every preview of the change's stack
 // itself, from the round's merge result, in this order:
 //
-//  1. plan every site and backend preview, as the tools do;
+//  1. plan every site and backend preview, as the tools do, and decide
+//     whether the stack is wired at its hostnames (decideHostnames);
 //  2. reserve the distribution of each site linked to a backend of the run, so
 //     its origin is known before anything is built;
 //  3. deploy each backend, its allowed-origin variables set to the origins of
 //     the sites linked to it;
 //  4. build and deploy each site, its API-address variables pointing at the
 //     backend previews it is connected to;
+//  5. wait for the hostnames the previews' distributions were given;
 //
 // and then spawns the QA run with QA_PREVIEWS and only the verify tools.
 
@@ -42,6 +44,11 @@ type qaStackOps struct {
 	planCompanion func(deps agenttools.DeployWebServicePreviewDeps, c agenttools.CompanionWebService) (agenttools.WebServicePreviewPlan, error)
 	// probePages finds out whether a deployed backend preview serves pages.
 	probePages func(ctx context.Context, url, healthURL string) agenttools.PreviewPagesProbe
+	// ensureSite and ensureBackend find-or-create a preview's record before
+	// its deploy, for the hostname deployment-server assigned it; nil: the
+	// round decides no hostnames (decideHostnames).
+	ensureSite    func(ctx context.Context, deps agenttools.DeployStaticSitePreviewDeps, plan agenttools.StaticSitePreviewPlan) (string, agenttools.PreviewState, error)
+	ensureBackend func(ctx context.Context, deps agenttools.DeployWebServicePreviewDeps, plan agenttools.WebServicePreviewPlan) (string, agenttools.PreviewState, error)
 }
 
 // qaStackOps is the stage's stack operations: the test seam's, or the tools'
@@ -65,6 +72,8 @@ func (s *stackDeployer) qaStackOps() qaStackOps {
 		},
 		planCompanion: agenttools.PlanCompanionWebServicePreview,
 		probePages:    agenttools.ProbeServesPages,
+		ensureSite:    agenttools.EnsureStaticSitePreview,
+		ensureBackend: agenttools.EnsureWebServicePreview,
 	}
 }
 
@@ -163,6 +172,27 @@ type qaStackPreview struct {
 	// until waitProbes; servesPages is what it found.
 	probe       chan agenttools.PreviewPagesProbe
 	servesPages bool
+	// hostname is, in a hostname-wired stack (decideHostnames), the hostname
+	// the preview is wired at; "" otherwise. noHostname is true on a member
+	// of a stack that isn't: its deploys serve no hostname.
+	hostname   string
+	noHostname bool
+	// previewID is a deployed backend's preview id; awaitsHostname is true on
+	// a deployed preview whose hostname the round waits for before its event
+	// (finishHostnames), and details a backend's for that event.
+	previewID      string
+	awaitsHostname bool
+	details        *previewDeployDetails
+}
+
+// wiredAddress is the address the stack wires p at: https://<its hostname>
+// in a hostname-wired stack, else cloudURL (its cloudfront.net URL, "" for
+// none).
+func (p *qaStackPreview) wiredAddress(cloudURL string) string {
+	if p.hostname == "" || cloudURL == "" {
+		return cloudURL
+	}
+	return "https://" + p.hostname
 }
 
 // qaStackRound is one stack-path round's deploys.
@@ -292,10 +322,15 @@ type stackDeployOptions struct {
 func (s *stackDeployer) deployPreviewStack(o stackDeployOptions, previewDeps *agenttools.DeployStaticSitePreviewDeps) (*qaStackRound, error) {
 	ctx, cancel := s.stopContext()
 	defer cancel()
+	s.shareHostnames(previewDeps)
 	r := &qaStackRound{stage: s, label: o.label, ops: s.qaStackOps(), ctx: ctx, siteDeps: *previewDeps, webDeps: *s.roundWebPreviewDeps(previewDeps),
 		readsBackendBrowserRoles: o.readsBackendBrowserRoles, allOrNothing: o.allOrNothing}
 	r.siteIDs = newSitePreviewIDs()
 	r.siteDeps.OnPreviewID = r.siteIDs.observe
+	if previewDeps.Hostnames != nil {
+		plan := agenttools.NewPreviewHostnamePlan(ctx, previewDeps.Hostnames)
+		r.siteDeps.HostnamePlan, r.webDeps.HostnamePlan = plan, plan
+	}
 	r.plan()
 	if o.companions {
 		s.lookupCompanions(r)
@@ -303,6 +338,7 @@ func (s *stackDeployer) deployPreviewStack(o stackDeployOptions, previewDeps *ag
 	}
 	reply, lookupFailed := s.stackWiringReply(r.ops)
 	r.pairs = withCompanionPairs(pairStack(r.sites, r.taskBackends(), reply.Links, lookupFailed), r.sites, r.companions)
+	r.decideHostnames()
 	if err := r.deploy(); err != nil {
 		return r, err
 	}
@@ -424,9 +460,10 @@ func (r *qaStackRound) fail(p *qaStackPreview, kind string, err error) {
 }
 
 // deploy reserves the linked sites' addresses, then deploys the backends, then
-// the sites, and then waits for the backends' pages probes. Only a user stop is
-// an error — and, for an all-or-nothing round, a failed backend preview, which
-// leaves every site undeployed (the reservations stay, for the next deploy).
+// the sites, then waits for their hostnames and the backends' pages probes.
+// Only a user stop is an error — and, for an all-or-nothing round, a failed
+// backend preview, which leaves every site undeployed (the reservations stay,
+// for the next deploy).
 func (r *qaStackRound) deploy() error {
 	if err := r.reserveSites(); err != nil {
 		return err
@@ -436,11 +473,20 @@ func (r *qaStackRound) deploy() error {
 	}
 	if r.allOrNothing {
 		if b := r.firstFailedBackend(); b != nil {
+			r.emitAwaitingBackends()
 			return stackBackendFailedError{repository: r.stage.entryName(b.repository), reason: b.err}
 		}
 	}
 	if err := r.deploySites(); err != nil {
 		return err
+	}
+	if err := r.finishHostnames(); err != nil {
+		return err
+	}
+	if r.allOrNothing {
+		if b := r.firstFailedBackend(); b != nil {
+			return stackBackendFailedError{repository: r.stage.entryName(b.repository), reason: b.err}
+		}
 	}
 	return r.waitProbes()
 }
@@ -452,7 +498,7 @@ func (r *qaStackRound) reserveSites() error {
 		if site.err != "" || !r.linkedToABackend(site) {
 			continue
 		}
-		origin, err := r.ops.reserveSite(r.ctx, r.siteDeps, site.site)
+		origin, err := r.ops.reserveSite(r.ctx, r.siteDepsFor(site), site.site)
 		if r.stage.stopped() {
 			return types.ErrJobStoppedByUser
 		}
@@ -497,6 +543,9 @@ func (r *qaStackRound) deployBackends() error {
 		}
 		io.WriteString(r.stage.logsWriter, line+"\n")
 		webDeps, facts := recordPreviewDeploy(r.webDeps)
+		if backend.noHostname {
+			webDeps.Hostnames, webDeps.HostnamePlan = nil, nil
+		}
 		if linked, ok := r.stage.linkedBackend(backend.repository); ok {
 			webDeps.PrepareBuild = r.stage.crossRepoPrepareBuild(r.label, linked, r.siteDeps.MergeResult)
 		}
@@ -520,10 +569,15 @@ func (r *qaStackRound) deployBackends() error {
 		}
 		backend.url, backend.healthURL = d.URL, d.HealthURL
 		backend.seed, backend.seedCommand = d.Seed, d.SeedCommand
+		backend.previewID = d.PreviewID
 		r.signInRoles(backend, d)
 		r.browserSignInRoles(backend, d)
 		r.webDeps.Record.AddURL(d.URL)
 		io.WriteString(r.stage.logsWriter, fmt.Sprintf("%s: the backend preview of %s is deployed at %s (health check %s)\n", r.label, backend.repository, d.URL, d.HealthURL))
+		if r.awaitHostname(backend, d.PreviewID) {
+			backend.details = facts.result(d)
+			continue
+		}
 		r.stage.emitPreviewDeploy(previewDeployResult{repo: r.stage.entryName(backend.repository), kind: qaPreviewBackend, url: d.URL, details: facts.result(d)})
 		r.startProbe(backend)
 	}
@@ -589,7 +643,7 @@ func (r *qaStackRound) deploySites() error {
 			line += fmt.Sprintf(" (pointing %s at its backend previews)", strings.Join(sortedKeys(addresses), ", "))
 		}
 		io.WriteString(r.stage.logsWriter, line+"\n")
-		url, err := r.ops.deploySite(r.ctx, r.siteDeps, site.site, addresses)
+		url, err := r.ops.deploySite(r.ctx, r.siteDepsFor(site), site.site, addresses)
 		if r.stage.stopped() {
 			return types.ErrJobStoppedByUser
 		}
@@ -601,6 +655,9 @@ func (r *qaStackRound) deploySites() error {
 		site.url = url
 		r.siteDeps.Record.AddURL(url)
 		io.WriteString(r.stage.logsWriter, fmt.Sprintf("%s: the preview of %s is deployed at %s\n", r.label, site.repository, url))
+		if r.awaitHostname(site, r.siteIDs.get(site.repository)) {
+			continue
+		}
 		r.stage.emitPreviewDeploy(previewDeployResult{repo: r.stage.entryName(site.repository), kind: qaPreviewSite, previewID: r.siteIDs.get(site.repository), url: url})
 	}
 	return nil

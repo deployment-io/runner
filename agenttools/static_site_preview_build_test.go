@@ -978,7 +978,7 @@ func (d closeNotifyingDoer) Do(req *http.Request) (*http.Response, error) {
 // blockingStore is a PreviewStore whose EnsurePreview waits until release closes.
 type blockingStore struct{ release chan struct{} }
 
-func (s blockingStore) EnsurePreview(string) (string, PreviewState, error) {
+func (s blockingStore) EnsurePreview(string, string) (string, PreviewState, error) {
 	<-s.release
 	return "p1", PreviewState{}, nil
 }
@@ -990,7 +990,7 @@ func TestEnsurePreviewGivesUpWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := ensurePreview(ctx, store, "acme-web")
+		_, _, err := ensurePreview(ctx, store, "acme-web", "")
 		done <- err
 	}()
 	time.Sleep(20 * time.Millisecond)

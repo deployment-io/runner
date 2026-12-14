@@ -107,6 +107,22 @@ type DeployStaticSitePreviewDeps struct {
 	// repository (its "<idx>-<name>") got from Store, before it builds or reserves
 	// anything: the QA stage puts it on the preview's events. Nil: not told.
 	OnPreviewID func(repository, previewID string)
+
+	// Hostnames, when set, serves the previews at the hostnames
+	// deployment-server assigns them (preview_hostname.go); nil keeps every
+	// preview at its cloudfront.net URL. HostnamePlan, set by a stack round,
+	// is its hostname decisions: its deploys don't wait for their hostnames.
+	Hostnames    *PreviewHostnames
+	HostnamePlan *PreviewHostnamePlan
+
+	// productionServiceName is, for one deploy of a QA stack site, the
+	// production deployment it is built like (EnsurePreview's); "" for the
+	// tool's previews.
+	productionServiceName string
+	// activateInBackground, set for the tool's publish_dir deploy, runs its
+	// hostname's activation in the background on a context that ends with the
+	// agent run, so the tool call doesn't wait for it (previewServing).
+	activateInBackground func(run func(ctx context.Context))
 }
 
 // withPreviewIDObserved is deps with its Store telling deps.OnPreviewID, for
@@ -125,8 +141,8 @@ type previewIDObserver struct {
 	observe func(previewID string)
 }
 
-func (s previewIDObserver) EnsurePreview(serviceName string) (string, PreviewState, error) {
-	id, existing, err := s.PreviewStore.EnsurePreview(serviceName)
+func (s previewIDObserver) EnsurePreview(serviceName, productionServiceName string) (string, PreviewState, error) {
+	id, existing, err := s.PreviewStore.EnsurePreview(serviceName, productionServiceName)
 	if err == nil && id != "" {
 		s.observe(id)
 	}
@@ -307,6 +323,10 @@ func handleDeployStaticSitePreview(ctx context.Context, deps DeployStaticSitePre
 	// Not cancelled when the agent run ends: an agent-built deploy runs to its end
 	// (the run's teardown waits for it, like any tool call), so it never leaves a
 	// half-made preview — a partial upload, or a distribution whose ID was never saved.
+	// Its hostname's activation, which can take minutes, runs in the background
+	// until the agent run ends instead: the call returns the cloudfront.net URL
+	// until the hostname has answered.
+	deps.activateInBackground = builds.background
 	out, err := deployPreviewDir(context.WithoutCancel(ctx), deps, serviceName, distDir, args.IsSPA)
 	if err != nil {
 		return "", err
@@ -326,11 +346,13 @@ var deployPreviewDir = deployPreviewDirectory
 func deployPreviewDirectory(ctx context.Context, deps DeployStaticSitePreviewDeps, serviceName, distDir string, isSPA bool) (deployStaticSitePreviewResult, error) {
 	// Resolve the persisted preview identity (find-or-create). The record is the
 	// source of truth for the deployment id + any existing distribution.
-	previewID, existing, err := ensurePreview(ctx, deps.Store, serviceName)
+	previewID, existing, err := ensurePreview(ctx, deps.Store, serviceName, deps.productionServiceName)
 	if err != nil {
 		return deployStaticSitePreviewResult{}, fmt.Errorf("ensure preview record: %w", err)
 	}
 	existing = deps.Distributions.fill(previewID, existing)
+	serving := previewServing{hostnames: deps.Hostnames, plan: deps.HostnamePlan, record: deps.Record, background: deps.activateInBackground}
+	alias := serving.alias(ctx, previewID, existing)
 
 	s3Client, cfClient, err := previewClients(ctx, deps)
 	if err != nil {
@@ -349,6 +371,7 @@ func deployPreviewDirectory(ctx context.Context, deps DeployStaticSitePreviewDep
 		ExistingDistArn:  existing.CloudFrontDistributionArn,
 		S3Client:         s3Client,
 		CloudfrontClient: cfClient,
+		Alias:            alias,
 		SkipDeployWait:   true, // return promptly; the CDN propagates async (verify_preview_reachable polls)
 		// A new distribution's id is saved the moment it exists, so a deploy that
 		// fails after it still leaves the preview deletable and redeployable.
@@ -382,8 +405,12 @@ func deployPreviewDirectory(ctx context.Context, deps DeployStaticSitePreviewDep
 		deps.Store.SavePreview(previewID, saved)
 	}
 
-	previewURL := "https://" + domain
-	recordPreviewDeploy(deps.Record, previewURL, res)
+	recordPreviewDeploy(deps.Record, "https://"+domain, res)
+	if !res.Aliased {
+		serving.refused(previewID, alias, res.AliasErr)
+		alias = nil
+	}
+	previewURL := serving.url(ctx, previewID, alias, domain)
 	return deployStaticSitePreviewResult{
 		URL:            previewURL,
 		Status:         "deployed",
@@ -421,9 +448,9 @@ func recordPreviewDeploy(record *PreviewRecord, previewURL string, res StaticPre
 // ensurePreview is Store.EnsurePreview, given up when ctx is cancelled. The RPC takes
 // no context, so a cancelled call leaves it to finish in the background: it only
 // find-or-creates the preview record, which the next deploy reuses.
-func ensurePreview(ctx context.Context, store PreviewStore, serviceName string) (string, PreviewState, error) {
+func ensurePreview(ctx context.Context, store PreviewStore, serviceName, productionServiceName string) (string, PreviewState, error) {
 	if ctx.Done() == nil {
-		return store.EnsurePreview(serviceName)
+		return store.EnsurePreview(serviceName, productionServiceName)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", PreviewState{}, err
@@ -435,7 +462,7 @@ func ensurePreview(ctx context.Context, store PreviewStore, serviceName string) 
 	}
 	done := make(chan reply, 1)
 	go func() {
-		id, existing, err := store.EnsurePreview(serviceName)
+		id, existing, err := store.EnsurePreview(serviceName, productionServiceName)
 		done <- reply{id, existing, err}
 	}()
 	select {

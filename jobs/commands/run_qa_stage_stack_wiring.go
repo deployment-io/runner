@@ -106,6 +106,7 @@ func applyingLink(links []task_previews.StackLinkV1, site, backend *qaStackPrevi
 // separator is "" (production lists a single origin) gets the first site's
 // origin only; each later site is not connected to backend ("single origin").
 // A site without an origin (its distribution couldn't be reserved) sets none.
+// In a hostname-wired stack a site's origin is https://<its hostname>.
 func stackOrigins(pairs []*qaStackPair, backend *qaStackPreview) map[string]string {
 	type variable struct {
 		separator string
@@ -133,7 +134,7 @@ func stackOrigins(pairs []*qaStackPair, backend *qaStackPreview) map[string]stri
 				got = &variable{separator: v.Separator}
 				vars[v.Name] = got
 			}
-			got.origins = append(got.origins, p.site.origin)
+			got.origins = append(got.origins, p.site.wiredAddress(p.site.origin))
 			p.originVariables = append(p.originVariables, v.Name)
 		}
 	}
@@ -146,8 +147,9 @@ func stackOrigins(pairs []*qaStackPair, backend *qaStackPreview) map[string]stri
 
 // stackAPIAddresses is the value of each of site's API-address variables: for
 // every backend it is connected to, https://<the backend preview's domain>
-// followed by the production URL's path. The first backend in work-dir order
-// sets a variable two backends would.
+// (in a hostname-wired stack, https://<its hostname>) followed by the
+// production URL's path. The first backend in work-dir order sets a variable
+// two backends would.
 func stackAPIAddresses(pairs []*qaStackPair, site *qaStackPreview) map[string]string {
 	out := map[string]string{}
 	for _, p := range pairs {
@@ -156,7 +158,7 @@ func stackAPIAddresses(pairs []*qaStackPair, site *qaStackPreview) map[string]st
 		}
 		for _, v := range p.link.APIURLVariables {
 			if _, set := out[v.Name]; !set {
-				out[v.Name] = strings.TrimRight(p.backend.url, "/") + urlPath(v.Path)
+				out[v.Name] = strings.TrimRight(p.backend.wiredAddress(p.backend.url), "/") + urlPath(v.Path)
 			}
 		}
 	}

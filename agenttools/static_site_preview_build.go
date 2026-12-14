@@ -1003,6 +1003,21 @@ func (b *previewBuilds) wait(ctx context.Context, service string, pb *previewBui
 
 // stop cancels the builds still running and waits for them to finish (and remove
 // their copies).
+// background runs run in the background on the context cancelled when the
+// agent run ends; stop waits for it. Once the run has ended it doesn't run.
+func (b *previewBuilds) background(run func(ctx context.Context)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ctx.Err() != nil {
+		return
+	}
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		run(b.ctx)
+	}()
+}
+
 func (b *previewBuilds) stop() {
 	b.mu.Lock()
 	b.cancel()

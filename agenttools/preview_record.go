@@ -101,6 +101,38 @@ func (r *PreviewRecord) SetDeployProbe(rawURL string, created bool, probePath st
 	r.probes[host] = &previewProbe{path: probePath}
 }
 
+// ShareProbe gives toURL's host the deploy probe of fromURL's host, the same
+// distribution served under another name: a preview's hostname shares its
+// cloudfront.net host's probe, so the hostname waits for the same upload and
+// either being served satisfies both.
+func (r *PreviewRecord) ShareProbe(fromURL, toURL string) {
+	if r == nil {
+		return
+	}
+	from, to := urlHost(fromURL), urlHost(toURL)
+	if from == "" || to == "" || from == to {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.created[from]; !ok {
+		return
+	}
+	r.created[to] = struct{}{}
+	if p := r.probes[from]; p != nil {
+		r.probes[to] = p
+	} else {
+		delete(r.probes, to)
+	}
+}
+
+// DeployProbe returns the probe path verify_preview_reachable still waits for
+// at rawURL's host, or "".
+func (r *PreviewRecord) DeployProbe(rawURL string) string {
+	path, _ := r.pendingProbe(urlHost(rawURL))
+	return path
+}
+
 // pendingProbe returns host's probe path while it hasn't been served yet, or "",
 // and the probe itself as a token for probeServed.
 func (r *PreviewRecord) pendingProbe(host string) (string, *previewProbe) {

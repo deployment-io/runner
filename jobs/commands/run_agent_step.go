@@ -2254,8 +2254,8 @@ type taskPreviewStore struct {
 	serviceType string
 }
 
-func (s taskPreviewStore) EnsurePreview(serviceName string) (string, agenttools.PreviewState, error) {
-	reply, err := runnerclient.Get().EnsureTaskPreview(s.orgID, s.taskID, serviceName, s.serviceType)
+func (s taskPreviewStore) EnsurePreview(serviceName, productionServiceName string) (string, agenttools.PreviewState, error) {
+	reply, err := runnerclient.Get().EnsureTaskPreview(s.orgID, s.taskID, serviceName, s.serviceType, productionServiceName)
 	if err != nil {
 		return "", agenttools.PreviewState{}, err
 	}
@@ -2267,8 +2267,8 @@ func (s taskPreviewStore) SavePreview(previewID string, r agenttools.PreviewStat
 }
 
 // previewStateFromReply maps EnsureV1's reply onto PreviewState: the CloudFront
-// distribution of any preview and, for a web service, its name and handles (empty
-// for other types).
+// distribution and assigned hostname of any preview and, for a web service, its
+// name and handles (empty for other types).
 func previewStateFromReply(reply task_previews.EnsureTaskPreviewReplyV1) agenttools.PreviewState {
 	return agenttools.PreviewState{
 		CloudFrontDistributionID: reply.ExistingDistID,
@@ -2281,6 +2281,8 @@ func previewStateFromReply(reply task_previews.EnsureTaskPreviewReplyV1) agentto
 		LoadBalancerArn:          reply.LoadBalancerArn,
 		LoadBalancerDns:          reply.LoadBalancerDns,
 		EcsServiceArn:            reply.EcsServiceArn,
+		Hostname:                 reply.Hostname,
+		CertificateDomain:        reply.CertificateDomain,
 	}
 }
 
@@ -2409,6 +2411,8 @@ func buildStaticSitePreviewDeps(ctx commandUtils.TaskJobContext, parameters map[
 		// shared by every Step on this runner (one image download, two at once).
 		// Each check carries this Job's pinned image.
 		VerifyBrowser: verifyBrowserForJob(runnerVerifyBrowser.run, parameters),
+		// The previews' hostnames, when deployment-server assigns them.
+		Hostnames: newPreviewHostnames(ctx, parameters, logsWriter),
 	}
 }
 
@@ -2425,6 +2429,7 @@ func buildImplementPreviewTools(ctx commandUtils.TaskJobContext, parameters map[
 	static := buildStaticSitePreviewDeps(ctx, parameters, workDirHost, logsWriter)
 	web := buildWebServicePreviewDeps(ctx, parameters, workDirHost, logsWriter, static.Record)
 	web.TestUsers = agenttools.NewPreviewTestUsers()
+	web.Hostnames = static.Hostnames
 	return implementPreviewTools{static: static, web: web}
 }
 

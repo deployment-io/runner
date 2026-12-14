@@ -316,7 +316,7 @@ type fakeQAWebStore struct {
 	saved int
 }
 
-func (s *fakeQAWebStore) EnsurePreview(string) (string, agenttools.PreviewState, error) {
+func (s *fakeQAWebStore) EnsurePreview(string, string) (string, agenttools.PreviewState, error) {
 	return "64f0c0ffee0123456789abcd", agenttools.PreviewState{}, nil
 }
 
@@ -329,6 +329,14 @@ func (s *fakeQAWebStore) SavePreview(string, agenttools.PreviewState) {
 type fakeQACloudFront struct {
 	mu      sync.Mutex
 	creates int
+}
+
+func (f *fakeQACloudFront) GetDistributionConfig(context.Context, *cloudfront.GetDistributionConfigInput, ...func(*cloudfront.Options)) (*cloudfront.GetDistributionConfigOutput, error) {
+	return &cloudfront.GetDistributionConfigOutput{DistributionConfig: &cloudfrontTypes.DistributionConfig{}}, nil
+}
+
+func (f *fakeQACloudFront) UpdateDistribution(context.Context, *cloudfront.UpdateDistributionInput, ...func(*cloudfront.Options)) (*cloudfront.UpdateDistributionOutput, error) {
+	return &cloudfront.UpdateDistributionOutput{}, nil
 }
 
 func (f *fakeQACloudFront) CreateDistribution(context.Context, *cloudfront.CreateDistributionInput, ...func(*cloudfront.Options)) (*cloudfront.CreateDistributionOutput, error) {

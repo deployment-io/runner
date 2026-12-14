@@ -74,6 +74,9 @@ type stackDeployer struct {
 	// eventRound is the running QA round's number, for its progress events; 0
 	// outside a QA round.
 	eventRound int
+	// hostnames serves the stack's previews at their hostnames, one for the
+	// whole Job (shareHostnames); nil until a deploy brings one.
+	hostnames *agenttools.PreviewHostnames
 
 	// Test seams; nil means the real thing. checkPreview is the buildability
 	// check for one repository; checkBackend is the backend check for one
