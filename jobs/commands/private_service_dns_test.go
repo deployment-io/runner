@@ -170,6 +170,10 @@ type fakeEcsService struct {
 	earlier []ecsTypes.Deployment
 	// updateErrs[i] is what the i-th UpdateService call returns.
 	updateErrs []error
+	// services, when set, are what DescribeServices returns in turn in place of
+	// service (the last one again once they run out); describes counts its calls.
+	services  []*ecsTypes.Service
+	describes int
 }
 
 const (
@@ -192,8 +196,12 @@ func (f *fakeEcsService) deploymentsOutput(deploymentID string) []ecsTypes.Deplo
 
 func (f *fakeEcsService) DescribeServices(_ context.Context, in *ecs.DescribeServicesInput, _ ...func(*ecs.Options)) (*ecs.DescribeServicesOutput, error) {
 	f.calls = append(f.calls, "DescribeServices "+strings.Join(in.Services, ","))
+	f.describes++
 	if f.describeErr != nil {
 		return nil, f.describeErr
+	}
+	if f.services != nil {
+		return &ecs.DescribeServicesOutput{Services: []ecsTypes.Service{*f.services[min(f.describes, len(f.services))-1]}}, nil
 	}
 	if f.service == nil {
 		return &ecs.DescribeServicesOutput{}, nil
