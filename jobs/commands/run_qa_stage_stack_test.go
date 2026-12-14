@@ -75,15 +75,23 @@ type fakeStackOps struct {
 	// "backend-<repo>".
 	ensured map[string]agenttools.PreviewState
 	refused map[string]bool
+	// ensureErr fails a preview's lookup before its deploy (ensureSite,
+	// ensureBackend); its deploy still finds ensured.
+	ensureErr map[string]error
 }
 
 // alias starts the activation of the hostname the round's plan chooses for
 // the preview previewID of repo deployed at cloudURL.
 func (f *fakeStackOps) alias(ctx context.Context, plan *agenttools.PreviewHostnamePlan, repo, previewID, cloudURL string) {
-	if plan == nil || f.ensured == nil || f.refused[repo] {
+	if plan == nil || f.ensured == nil {
 		return
 	}
-	if h := plan.Choose(ctx, previewID, f.ensured[repo]); h != nil {
+	h := plan.Choose(ctx, previewID, f.ensured[repo])
+	switch {
+	case h == nil:
+	case f.refused[repo]:
+		plan.Refuse(previewID, h.Hostname, errors.New("CNAMEAlreadyExists: taken"))
+	default:
 		plan.Start(previewID, h.Hostname, strings.TrimPrefix(cloudURL, "https://")+".")
 	}
 }
@@ -210,10 +218,16 @@ func (f *fakeStackOps) ops() *qaStackOps {
 	if f.ensured != nil {
 		ops.ensureSite = func(_ context.Context, _ agenttools.DeployStaticSitePreviewDeps, p agenttools.StaticSitePreviewPlan) (string, agenttools.PreviewState, error) {
 			f.event("ensure site " + p.Repository)
+			if err := f.ensureErr[p.Repository]; err != nil {
+				return "", agenttools.PreviewState{}, err
+			}
 			return "site-" + p.Repository, f.ensured[p.Repository], nil
 		}
 		ops.ensureBackend = func(_ context.Context, _ agenttools.DeployWebServicePreviewDeps, p agenttools.WebServicePreviewPlan) (string, agenttools.PreviewState, error) {
 			f.event("ensure backend " + p.Repository)
+			if err := f.ensureErr[p.Repository]; err != nil {
+				return "", agenttools.PreviewState{}, err
+			}
 			return "backend-" + p.Repository, f.ensured[p.Repository], nil
 		}
 	}

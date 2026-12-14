@@ -119,6 +119,10 @@ type DeployStaticSitePreviewDeps struct {
 	// production deployment it is built like (EnsurePreview's); "" for the
 	// tool's previews.
 	productionServiceName string
+	// activateInBackground, set for the tool's publish_dir deploy, runs its
+	// hostname's activation in the background on a context that ends with the
+	// agent run, so the tool call doesn't wait for it (previewServing).
+	activateInBackground func(run func(ctx context.Context))
 }
 
 // withPreviewIDObserved is deps with its Store telling deps.OnPreviewID, for
@@ -319,6 +323,10 @@ func handleDeployStaticSitePreview(ctx context.Context, deps DeployStaticSitePre
 	// Not cancelled when the agent run ends: an agent-built deploy runs to its end
 	// (the run's teardown waits for it, like any tool call), so it never leaves a
 	// half-made preview — a partial upload, or a distribution whose ID was never saved.
+	// Its hostname's activation, which can take minutes, runs in the background
+	// until the agent run ends instead: the call returns the cloudfront.net URL
+	// until the hostname has answered.
+	deps.activateInBackground = builds.background
 	out, err := deployPreviewDir(context.WithoutCancel(ctx), deps, serviceName, distDir, args.IsSPA)
 	if err != nil {
 		return "", err
@@ -343,7 +351,7 @@ func deployPreviewDirectory(ctx context.Context, deps DeployStaticSitePreviewDep
 		return deployStaticSitePreviewResult{}, fmt.Errorf("ensure preview record: %w", err)
 	}
 	existing = deps.Distributions.fill(previewID, existing)
-	serving := previewServing{hostnames: deps.Hostnames, plan: deps.HostnamePlan, record: deps.Record}
+	serving := previewServing{hostnames: deps.Hostnames, plan: deps.HostnamePlan, record: deps.Record, background: deps.activateInBackground}
 	alias := serving.alias(ctx, previewID, existing)
 
 	s3Client, cfClient, err := previewClients(ctx, deps)
@@ -399,10 +407,10 @@ func deployPreviewDirectory(ctx context.Context, deps DeployStaticSitePreviewDep
 
 	recordPreviewDeploy(deps.Record, "https://"+domain, res)
 	if !res.Aliased {
+		serving.refused(previewID, alias, res.AliasErr)
 		alias = nil
 	}
 	previewURL := serving.url(ctx, previewID, alias, domain)
-	deps.Record.ShareProbe("https://"+domain, previewURL)
 	return deployStaticSitePreviewResult{
 		URL:            previewURL,
 		Status:         "deployed",

@@ -91,8 +91,10 @@ type StaticPreviewDeployResult struct {
 	// UploadedKeys are the S3 keys this deploy uploaded (paths relative to the
 	// upload root, "/"-separated), sorted.
 	UploadedKeys []string
-	// Aliased is true when the distribution serves the input's Alias.
-	Aliased bool
+	// Aliased is true when the distribution serves the input's Alias;
+	// AliasErr is why it doesn't, when there was one to serve.
+	Aliased  bool
+	AliasErr error
 }
 
 // sortedUploadedKeys returns the keys of uploaded, sorted.
@@ -192,10 +194,11 @@ func DeployStaticSitePreview(in StaticPreviewDeployInput, logsWriter io.Writer) 
 		io.WriteString(logsWriter, fmt.Sprintf("Could not mark previous preview files as stale (the preview is live): %s\n", err))
 	}
 
-	dist, aliased, err := deployAliasedPreviewDistribution(in.CloudfrontClient, in, bucketLocation, logsWriter)
+	dist, aliasErr, err := deployAliasedPreviewDistribution(in.CloudfrontClient, in, bucketLocation, logsWriter)
 	if err != nil {
 		return StaticPreviewDeployResult{}, err
 	}
+	aliased := in.Alias != nil && aliasErr == nil
 	if dist == nil {
 		arn, err := previewDistributionArn(in.CloudfrontClient, in)
 		if err != nil {
@@ -206,7 +209,7 @@ func DeployStaticSitePreview(in StaticPreviewDeployInput, logsWriter io.Writer) 
 		}
 		// An adopted distribution's domain goes back with it, for the caller to save;
 		// a reused one's is already on the preview record.
-		return StaticPreviewDeployResult{DistributionID: in.ExistingDistID, DistributionArn: arn, DomainName: adoptedDomain, UploadedKeys: sortedUploadedKeys(uploadedKeys), Aliased: aliased}, nil
+		return StaticPreviewDeployResult{DistributionID: in.ExistingDistID, DistributionArn: arn, DomainName: adoptedDomain, UploadedKeys: sortedUploadedKeys(uploadedKeys), Aliased: aliased, AliasErr: aliasErr}, nil
 	}
 	cf := in.CloudfrontClient
 
@@ -230,6 +233,7 @@ func DeployStaticSitePreview(in StaticPreviewDeployInput, logsWriter io.Writer) 
 		DomainName:      aws.ToString(dist.DomainName),
 		UploadedKeys:    sortedUploadedKeys(uploadedKeys),
 		Aliased:         aliased,
+		AliasErr:        aliasErr,
 	}, nil
 }
 
@@ -252,7 +256,7 @@ func ReservePreviewDistribution(in StaticPreviewDeployInput, logsWriter io.Write
 	if in.ExistingDistID != "" {
 		return reserveAdoptedPreviewDistribution(in, bucketLocation, adoptedDomain, logsWriter)
 	}
-	dist, aliased, err := deployAliasedPreviewDistribution(in.CloudfrontClient, in, bucketLocation, logsWriter)
+	dist, aliasErr, err := deployAliasedPreviewDistribution(in.CloudfrontClient, in, bucketLocation, logsWriter)
 	if err != nil {
 		return StaticPreviewDeployResult{}, err
 	}
@@ -264,7 +268,8 @@ func ReservePreviewDistribution(in StaticPreviewDeployInput, logsWriter io.Write
 		DistributionID:  aws.ToString(dist.Id),
 		DistributionArn: aws.ToString(dist.ARN),
 		DomainName:      aws.ToString(dist.DomainName),
-		Aliased:         aliased,
+		Aliased:         in.Alias != nil && aliasErr == nil,
+		AliasErr:        aliasErr,
 	}, nil
 }
 
@@ -272,7 +277,7 @@ func ReservePreviewDistribution(in StaticPreviewDeployInput, logsWriter io.Write
 // adoptPreviewDistribution found: its routing is brought in line with IsSPA and the
 // bucket policy attached for it, as for a reused one.
 func reserveAdoptedPreviewDistribution(in StaticPreviewDeployInput, bucketLocation *string, domain string, logsWriter io.Writer) (StaticPreviewDeployResult, error) {
-	_, aliased, err := deployAliasedPreviewDistribution(in.CloudfrontClient, in, bucketLocation, logsWriter)
+	_, aliasErr, err := deployAliasedPreviewDistribution(in.CloudfrontClient, in, bucketLocation, logsWriter)
 	if err != nil {
 		return StaticPreviewDeployResult{}, err
 	}
@@ -284,7 +289,7 @@ func reserveAdoptedPreviewDistribution(in StaticPreviewDeployInput, bucketLocati
 		return StaticPreviewDeployResult{}, err
 	}
 	io.WriteString(logsWriter, fmt.Sprintf("Preview distribution reserved: %s (propagating)\n", in.ExistingDistID))
-	return StaticPreviewDeployResult{DistributionID: in.ExistingDistID, DistributionArn: arn, DomainName: domain, Aliased: aliased}, nil
+	return StaticPreviewDeployResult{DistributionID: in.ExistingDistID, DistributionArn: arn, DomainName: domain, Aliased: in.Alias != nil && aliasErr == nil, AliasErr: aliasErr}, nil
 }
 
 // previewDistributionComment is the Comment every preview distribution carries
@@ -390,10 +395,10 @@ func deployPreviewDistribution(cf previewCloudfront, in StaticPreviewDeployInput
 // DeployStaticSitePreview. On reuse (ExistingDistID set) it brings the
 // existing distribution's routing in line with IsSPA (and gives it in.Alias)
 // and returns a nil distribution; on a first deploy it creates the OAC and a
-// distribution already configured that way. aliased is true when the
-// distribution serves in.Alias.
+// distribution already configured that way. aliasErr is why the
+// distribution doesn't serve in.Alias, when it is set and doesn't.
 func deployAliasedPreviewDistribution(cf previewCloudfront, in StaticPreviewDeployInput, bucketLocation *string,
-	logsWriter io.Writer) (dist *cloudfrontTypes.Distribution, aliased bool, err error) {
+	logsWriter io.Writer) (dist *cloudfrontTypes.Distribution, aliasErr error, err error) {
 	// A plain static site writes <page>/index.html; S3 only serves that at
 	// <page>/index.html, so a viewer-request function maps <page>/ onto it, as
 	// production does. An SPA instead relies on the 403/404 → /index.html rewrite.
@@ -401,7 +406,7 @@ func deployAliasedPreviewDistribution(cf previewCloudfront, in StaticPreviewDepl
 	if !in.IsSPA {
 		arn, err := ensurePreviewRoutingFunction(cf)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		routingARN = arn
 	}
@@ -410,15 +415,15 @@ func deployAliasedPreviewDistribution(cf previewCloudfront, in StaticPreviewDepl
 	// CachingDisabled policy, so the re-uploaded content is served immediately — no
 	// invalidation needed.
 	if in.ExistingDistID != "" {
-		aliased, err := redeployPreviewDistribution(cf, in, routingARN, logsWriter)
-		return nil, aliased, err
+		aliasErr, err := redeployPreviewDistribution(cf, in, routingARN, logsWriter)
+		return nil, aliasErr, err
 	}
 
 	// First deploy: stand up the distribution. Uses the managed CachingDisabled
 	// policy (cachingDisabledPolicyID) rather than creating a per-preview one.
 	oacID, err := ensurePreviewOriginAccessControl(cf, "preview-"+in.PreviewID, logsWriter)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	behavior := aws_utils.CreateDefaultCacheBehavior(bucketLocation, aws.String(cachingDisabledPolicyID))
 	s3Domain := previewBucketName(in) + ".s3." + in.Region + ".amazonaws.com"
@@ -426,14 +431,14 @@ func deployAliasedPreviewDistribution(cf previewCloudfront, in StaticPreviewDepl
 	reconcilePreviewRouting(distConfig, in.IsSPA, routingARN)
 
 	io.WriteString(logsWriter, "Creating preview CloudFront distribution\n")
-	out, aliased, err := createAliasedDistribution(context.TODO(), cf, distConfig, in.Alias, logsWriter)
+	out, aliasErr, err := createAliasedDistribution(context.TODO(), cf, distConfig, in.Alias, logsWriter)
 	if err != nil {
-		return nil, false, fmt.Errorf("create preview distribution: %w", err)
+		return nil, nil, fmt.Errorf("create preview distribution: %w", err)
 	}
 	if in.OnDistributionCreated != nil && out.Distribution != nil {
 		in.OnDistributionCreated(aws.ToString(out.Distribution.Id), aws.ToString(out.Distribution.ARN), aws.ToString(out.Distribution.DomainName))
 	}
-	return out.Distribution, aliased, nil
+	return out.Distribution, aliasErr, nil
 }
 
 // distributionCreator is CloudFront's CreateDistribution.
@@ -444,22 +449,23 @@ type distributionCreator interface {
 // createAliasedDistribution creates the distribution of config serving alias
 // (nil: none). When CloudFront refuses it with the alias (a hostname another
 // distribution still holds: CNAMEAlreadyExists), that is logged and it is
-// created without; aliased says whether it serves alias.
-func createAliasedDistribution(ctx context.Context, cf distributionCreator, config *cloudfrontTypes.DistributionConfig, alias *PreviewHostname, logs io.Writer) (*cloudfront.CreateDistributionOutput, bool, error) {
+// created without; aliasErr is then CloudFront's refusal.
+func createAliasedDistribution(ctx context.Context, cf distributionCreator, config *cloudfrontTypes.DistributionConfig, alias *PreviewHostname, logs io.Writer) (out *cloudfront.CreateDistributionOutput, aliasErr error, err error) {
 	if alias != nil {
 		aliasedConfig := *config
 		withPreviewAlias(&aliasedConfig, alias)
 		out, err := cf.CreateDistribution(ctx, &cloudfront.CreateDistributionInput{DistributionConfig: &aliasedConfig})
 		if err == nil {
-			return out, true, nil
+			return out, nil, nil
 		}
 		io.WriteString(logs, fmt.Sprintf("Could not create the preview distribution serving %s (%s); creating it at its cloudfront.net domain only\n", alias.Hostname, err))
+		aliasErr = err
 	}
-	out, err := cf.CreateDistribution(ctx, &cloudfront.CreateDistributionInput{DistributionConfig: config})
+	out, err = cf.CreateDistribution(ctx, &cloudfront.CreateDistributionInput{DistributionConfig: config})
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
-	return out, false, nil
+	return out, aliasErr, nil
 }
 
 // ensurePreviewOriginAccessControl creates the preview's OAC, or returns the id of
@@ -513,26 +519,25 @@ func findPreviewOriginAccessControl(cf previewOriginAccessControls, name string)
 
 // redeployPreviewDistribution updates an existing preview distribution's routing
 // to match IsSPA when it differs, and gives it in.Alias: when that update
-// fails, it is logged and the routing alone is updated. It reports whether
-// the distribution serves in.Alias.
-func redeployPreviewDistribution(cf previewDistributions, in StaticPreviewDeployInput, routingARN string, logsWriter io.Writer) (bool, error) {
+// fails, it is logged and the routing alone is updated. aliasErr is why the
+// distribution doesn't serve in.Alias, when it is set and doesn't.
+func redeployPreviewDistribution(cf previewDistributions, in StaticPreviewDeployInput, routingARN string, logsWriter io.Writer) (aliasErr error, err error) {
 	io.WriteString(logsWriter, fmt.Sprintf("Redeployed preview to existing distribution: %s\n", in.ExistingDistID))
-	aliased := in.Alias != nil
 	changed, err := reconcileExistingPreviewDistribution(cf, in.ExistingDistID, in.IsSPA, routingARN, in.Alias)
 	if err != nil && in.Alias != nil {
 		io.WriteString(logsWriter, fmt.Sprintf("Could not give preview distribution %s its hostname %s (%s); it keeps its cloudfront.net domain\n", in.ExistingDistID, in.Alias.Hostname, err))
-		aliased = false
+		aliasErr = err
 		changed, err = reconcileExistingPreviewDistribution(cf, in.ExistingDistID, in.IsSPA, routingARN, nil)
 	}
 	if err != nil || !changed {
-		return aliased && err == nil, err
+		return aliasErr, err
 	}
 	if in.IsSPA {
 		io.WriteString(logsWriter, fmt.Sprintf("Updated preview distribution %s to serve /index.html for client-side routes (takes a few minutes to propagate)\n", in.ExistingDistID))
 	} else {
 		io.WriteString(logsWriter, fmt.Sprintf("Updated preview distribution %s to serve <page>/index.html at <page>/ (takes a few minutes to propagate)\n", in.ExistingDistID))
 	}
-	return aliased, nil
+	return aliasErr, nil
 }
 
 // buildPreviewDistributionConfig is a param-free distribution config for a preview

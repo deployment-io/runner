@@ -173,8 +173,10 @@ type qaStackPreview struct {
 	probe       chan agenttools.PreviewPagesProbe
 	servesPages bool
 	// hostname is, in a hostname-wired stack (decideHostnames), the hostname
-	// the preview is wired at; "" otherwise.
-	hostname string
+	// the preview is wired at; "" otherwise. noHostname is true on a member
+	// of a stack that isn't: its deploys serve no hostname.
+	hostname   string
+	noHostname bool
 	// previewID is a deployed backend's preview id; awaitsHostname is true on
 	// a deployed preview whose hostname the round waits for before its event
 	// (finishHostnames), and details a backend's for that event.
@@ -471,6 +473,7 @@ func (r *qaStackRound) deploy() error {
 	}
 	if r.allOrNothing {
 		if b := r.firstFailedBackend(); b != nil {
+			r.emitAwaitingBackends()
 			return stackBackendFailedError{repository: r.stage.entryName(b.repository), reason: b.err}
 		}
 	}
@@ -495,7 +498,7 @@ func (r *qaStackRound) reserveSites() error {
 		if site.err != "" || !r.linkedToABackend(site) {
 			continue
 		}
-		origin, err := r.ops.reserveSite(r.ctx, r.siteDeps, site.site)
+		origin, err := r.ops.reserveSite(r.ctx, r.siteDepsFor(site), site.site)
 		if r.stage.stopped() {
 			return types.ErrJobStoppedByUser
 		}
@@ -540,6 +543,9 @@ func (r *qaStackRound) deployBackends() error {
 		}
 		io.WriteString(r.stage.logsWriter, line+"\n")
 		webDeps, facts := recordPreviewDeploy(r.webDeps)
+		if backend.noHostname {
+			webDeps.Hostnames, webDeps.HostnamePlan = nil, nil
+		}
 		if linked, ok := r.stage.linkedBackend(backend.repository); ok {
 			webDeps.PrepareBuild = r.stage.crossRepoPrepareBuild(r.label, linked, r.siteDeps.MergeResult)
 		}
@@ -637,7 +643,7 @@ func (r *qaStackRound) deploySites() error {
 			line += fmt.Sprintf(" (pointing %s at its backend previews)", strings.Join(sortedKeys(addresses), ", "))
 		}
 		io.WriteString(r.stage.logsWriter, line+"\n")
-		url, err := r.ops.deploySite(r.ctx, r.siteDeps, site.site, addresses)
+		url, err := r.ops.deploySite(r.ctx, r.siteDepsFor(site), site.site, addresses)
 		if r.stage.stopped() {
 			return types.ErrJobStoppedByUser
 		}

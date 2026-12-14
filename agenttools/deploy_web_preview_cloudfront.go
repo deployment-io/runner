@@ -23,11 +23,12 @@ const allViewerOriginRequestPolicyID = "216adef6-5c7f-47e4-b989-5492eafa07d3"
 // webPreviewOriginID is the id of the distribution's one origin, the load balancer.
 const webPreviewOriginID = "preview-load-balancer"
 
-// webPreviewDistribution is a distribution's id, ARN and domain, and whether
-// it serves the preview's alias.
+// webPreviewDistribution is a distribution's id, ARN and domain, whether it
+// serves the preview's alias and, when it was to and doesn't, why.
 type webPreviewDistribution struct {
 	id, arn, domain string
 	aliased         bool
+	aliasErr        error
 }
 
 // createWebPreviewDistribution creates the backend preview's distribution in front of
@@ -38,7 +39,7 @@ func createWebPreviewDistribution(ctx context.Context, cf WebPreviewCloudFront, 
 		return webPreviewDistribution{}, fmt.Errorf("the preview's load balancer has no DNS name")
 	}
 	io.WriteString(logs, "Creating the backend preview's CloudFront distribution\n")
-	out, aliased, err := createAliasedDistribution(ctx, cf, buildWebPreviewDistributionConfig(t.previewID, t.loadBalancerDNS, time.Now()), t.alias, logs)
+	out, aliasErr, err := createAliasedDistribution(ctx, cf, buildWebPreviewDistributionConfig(t.previewID, t.loadBalancerDNS, time.Now()), t.alias, logs)
 	if err != nil {
 		return webPreviewDistribution{}, fmt.Errorf("create the preview's CloudFront distribution: %w", err)
 	}
@@ -46,10 +47,11 @@ func createWebPreviewDistribution(ctx context.Context, cf WebPreviewCloudFront, 
 		return webPreviewDistribution{}, fmt.Errorf("create the preview's CloudFront distribution: no distribution in the reply")
 	}
 	d := webPreviewDistribution{
-		id:      aws.ToString(out.Distribution.Id),
-		arn:     aws.ToString(out.Distribution.ARN),
-		domain:  aws.ToString(out.Distribution.DomainName),
-		aliased: aliased,
+		id:       aws.ToString(out.Distribution.Id),
+		arn:      aws.ToString(out.Distribution.ARN),
+		domain:   aws.ToString(out.Distribution.DomainName),
+		aliased:  t.alias != nil && aliasErr == nil,
+		aliasErr: aliasErr,
 	}
 	io.WriteString(logs, fmt.Sprintf("Preview distribution created: %s (propagating)\n", d.id))
 	return d, nil

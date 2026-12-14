@@ -117,6 +117,8 @@ func ReserveStaticSitePreview(ctx context.Context, deps DeployStaticSitePreviewD
 	if res.Aliased {
 		// The round collects it; until then the site is at its cloudfront.net URL.
 		serving.url(ctx, previewID, alias, res.DomainName)
+	} else {
+		serving.refused(previewID, alias, res.AliasErr)
 	}
 	return previewURL, nil
 }

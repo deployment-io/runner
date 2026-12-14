@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	acmTypes "github.com/aws/aws-sdk-go-v2/service/acm/types"
 	"github.com/deployment-io/deployment-runner-kit/enums/parameters_enums"
 	"github.com/deployment-io/deployment-runner-kit/jobs"
 	"github.com/deployment-io/deployment-runner-kit/task_previews"
@@ -365,6 +366,40 @@ func TestRebuildStackStops(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(f.events, ","), "deploy site") {
 		t.Errorf("a site deployed after the stop: %v", f.events)
+	}
+}
+
+// A rebuild whose second backend fails still sends the event of the first,
+// deployed and awaiting its hostname, at its cloudfront.net URL, without
+// waiting for that hostname to answer.
+func TestRebuildBackendFailedSendsAwaitingBackendEvents(t *testing.T) {
+	rpc := recordTaskEvents(t)
+	f := rebuildStackOps()
+	f.backends["2-orders"] = "orders"
+	f.ensured = map[string]agenttools.PreviewState{"0-web": hostnamed(webHostname), "1-api": hostnamed(apiHostname), "2-orders": {}}
+	f.deployErr = map[string]error{"backend:2-orders": errors.New("the image build failed")}
+	d, _ := rebuildTestDeployer(t, f, []string{"web", "api", "orders"}, []string{"0-web"}, []string{"1-api", "2-orders"})
+	// The API's hostname never answers, and isn't given up on for 10 minutes.
+	server := &fakeHostnameServer{cert: acmTypes.CertificateStatusIssued, silent: map[string]bool{apiHostname: true}}
+	d.hostnames = server.hostnames()
+	done := make(chan error, 1)
+	go func() { done <- rebuildStack(d, nil) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.HasPrefix(err.Error(), "Rebuild preview: the backend preview of orders failed to deploy: ") {
+			t.Fatalf("error = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the rebuild waited for the API's hostname")
+	}
+	got := map[string]string{}
+	for _, e := range sentEvents(t, rpc, rebuildJobID) {
+		if p := e.PreviewDeploy; p != nil {
+			got[p.Kind+":"+e.Repo] = p.URL + p.Error
+		}
+	}
+	if got["backend:api"] != "https://b-1-api.cloudfront.net" || !strings.Contains(got["backend:orders"], "the image build failed") {
+		t.Errorf("events = %v", got)
 	}
 }
 

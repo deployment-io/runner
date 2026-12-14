@@ -664,6 +664,7 @@ func deployWebServicePreviewAs(ctx context.Context, deps DeployWebServicePreview
 
 	deps.Record.AddURL("https://" + dist.domain)
 	if !dist.aliased {
+		serving.refused(previewID, alias, dist.aliasErr)
 		alias = nil
 	}
 	previewURL := serving.url(ctx, previewID, alias, dist.domain)
@@ -808,7 +809,8 @@ func ensureWebPreviewDistribution(ctx context.Context, deps DeployWebServicePrev
 		io.WriteString(logs, fmt.Sprintf("Reusing the preview's CloudFront distribution: %s\n", existing.CloudFrontDistributionID))
 		d := webPreviewDistribution{id: existing.CloudFrontDistributionID, arn: existing.CloudFrontDistributionArn, domain: existing.CloudFrontDomainName}
 		if t.alias != nil {
-			d.aliased = aliasWebPreviewDistribution(ctx, deps, d.id, t.alias, logs)
+			d.aliasErr = aliasWebPreviewDistribution(ctx, deps, d.id, t.alias, logs)
+			d.aliased = d.aliasErr == nil
 		}
 		return d, nil
 	}
@@ -834,9 +836,8 @@ func ensureWebPreviewDistribution(ctx context.Context, deps DeployWebServicePrev
 }
 
 // aliasWebPreviewDistribution gives the reused distribution id the alias,
-// keeping every alias it has, and reports whether it serves it. A failure is
-// logged.
-func aliasWebPreviewDistribution(ctx context.Context, deps DeployWebServicePreviewDeps, id string, alias *PreviewHostname, logs io.Writer) bool {
+// keeping every alias it has: nil once it serves it, else why not (logged).
+func aliasWebPreviewDistribution(ctx context.Context, deps DeployWebServicePreviewDeps, id string, alias *PreviewHostname, logs io.Writer) error {
 	err := errors.New("no CloudFront client")
 	if deps.BuildCloudFront != nil {
 		var cf WebPreviewCloudFront
@@ -846,9 +847,9 @@ func aliasWebPreviewDistribution(ctx context.Context, deps DeployWebServicePrevi
 	}
 	if err != nil {
 		io.WriteString(logs, fmt.Sprintf("Could not give the preview's distribution %s its hostname %s (%s); it keeps its cloudfront.net domain\n", id, alias.Hostname, err))
-		return false
+		return err
 	}
-	return true
+	return nil
 }
 
 // updateDistributionAlias gives the distribution id alias (withPreviewAlias),

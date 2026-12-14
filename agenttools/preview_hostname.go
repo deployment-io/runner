@@ -19,7 +19,9 @@ package agenttools
 //     uses that URL.
 //
 // Anything that fails along the way is logged and the preview keeps its
-// cloudfront.net URL. Without a hostname or a certificate domain in the reply
+// cloudfront.net URL — except in a stack round wired at its hostnames, whose
+// peers were built against them: there the round fails the preview's deploy
+// (PreviewHostnamePlan.Refuse and Wait carry why). Without a hostname or a certificate domain in the reply
 // (an older deployment-server, or the feature off) nothing here runs.
 
 import (
@@ -322,7 +324,10 @@ func (h *PreviewHostnames) Activate(ctx context.Context, previewID, hostname, di
 		return HostnameResult{Written: true, Answered: true}
 	}
 	written, err := h.reportHostname(ctx, previewID, hostname, domain)
-	if err == nil && !written {
+	switch {
+	case err != nil:
+		err = fmt.Errorf("reporting it to deployment-server failed: %w", err)
+	case !written:
 		err = errors.New("deployment-server didn't write its DNS record")
 	}
 	if err != nil {
@@ -427,12 +432,24 @@ func answersHTTPS(ctx context.Context, url string) error {
 	return nil
 }
 
+// answeredFor reports whether hostname already answered in this Job for the
+// distribution at distributionDomain (Activate's cache).
+func (h *PreviewHostnames) answeredFor(hostname, distributionDomain string) bool {
+	domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(distributionDomain), "."))
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return domain != "" && h.answered[hostname] == domain
+}
+
 // previewServing is how one deploy serves its preview: its Job's hostnames,
 // its round's plan (nil outside a stack round) and the run's preview record.
+// background, when set (and no plan), runs an activation in the background on
+// a context that ends with the agent run, so the deploy doesn't wait for it.
 type previewServing struct {
-	hostnames *PreviewHostnames
-	plan      *PreviewHostnamePlan
-	record    *PreviewRecord
+	hostnames  *PreviewHostnames
+	plan       *PreviewHostnamePlan
+	record     *PreviewRecord
+	background func(run func(ctx context.Context))
 }
 
 // alias is the hostname the preview previewID, with existing on record, is
@@ -446,9 +463,13 @@ func (s previewServing) alias(ctx context.Context, previewID string, existing Pr
 
 // url is the URL of a preview deployed at distributionDomain whose
 // distribution carries alias (nil: none): https://<hostname> once it answers
-// — both hosts then recorded for the verify tools — else
-// https://<distributionDomain>. Under a plan it doesn't wait: the activation
-// starts in the background, for the round to collect (PreviewHostnamePlan.Wait).
+// — both hosts then recorded for the verify tools, the hostname sharing the
+// distribution's deploy probe — else https://<distributionDomain>. Under a
+// plan it doesn't wait: the activation starts in the background, for the
+// round to collect (PreviewHostnamePlan.Wait). With background it doesn't
+// wait either: a hostname that already answered for the distribution is used
+// at once; otherwise the activation runs in the background, recording both
+// hosts once it answers, and this deploy keeps the cloudfront.net URL.
 func (s previewServing) url(ctx context.Context, previewID string, alias *PreviewHostname, distributionDomain string) string {
 	cloudURL := "https://" + distributionDomain
 	if alias == nil || s.hostnames == nil {
@@ -458,12 +479,43 @@ func (s previewServing) url(ctx context.Context, previewID string, alias *Previe
 		s.plan.Start(previewID, alias.Hostname, distributionDomain)
 		return cloudURL
 	}
+	if s.background != nil {
+		if s.hostnames.answeredFor(alias.Hostname, distributionDomain) {
+			return s.served(cloudURL, alias.Hostname)
+		}
+		s.background(func(ctx context.Context) {
+			if s.hostnames.Activate(ctx, previewID, alias.Hostname, distributionDomain).Answered {
+				s.served(cloudURL, alias.Hostname)
+			}
+		})
+		return cloudURL
+	}
 	if !s.hostnames.Activate(ctx, previewID, alias.Hostname, distributionDomain).Answered {
 		return cloudURL
 	}
-	hostURL := "https://" + alias.Hostname
+	return s.served(cloudURL, alias.Hostname)
+}
+
+// refused tells the round's plan that the distribution of the preview
+// previewID couldn't be given alias (nil: none was asked), for why: a preview
+// the plan wired at its hostname then isn't served there.
+func (s previewServing) refused(previewID string, alias *PreviewHostname, why error) {
+	if s.plan == nil || alias == nil {
+		return
+	}
+	if why == nil {
+		why = errors.New("CloudFront didn't take it")
+	}
+	s.plan.Refuse(previewID, alias.Hostname, why)
+}
+
+// served records the preview at cloudURL as served at hostname too, and
+// returns https://<hostname>.
+func (s previewServing) served(cloudURL, hostname string) string {
+	hostURL := "https://" + hostname
 	s.record.AddURL(cloudURL)
 	s.record.AddURL(hostURL)
+	s.record.ShareProbe(cloudURL, hostURL)
 	return hostURL
 }
 
@@ -483,7 +535,14 @@ type pendingHostname struct {
 	hostname string
 	done     chan struct{}
 	result   HostnameResult
+	// refused is true when no activation runs: the distribution couldn't be
+	// given the hostname (Refuse).
+	refused bool
 }
+
+// ErrAliasRefused is wrapped by a HostnameResult's Err when the preview's
+// distribution couldn't be given its hostname, so none was activated.
+var ErrAliasRefused = errors.New("its CloudFront distribution couldn't be given the hostname")
 
 // NewPreviewHostnamePlan is a round's plan; its activations stop with ctx.
 func NewPreviewHostnamePlan(ctx context.Context, hostnames *PreviewHostnames) *PreviewHostnamePlan {
@@ -511,10 +570,10 @@ func (p *PreviewHostnamePlan) Choose(ctx context.Context, previewID string, exis
 }
 
 // Start activates hostname for previewID in the background, once per
-// preview and hostname.
+// preview and hostname; it replaces a refusal (Refuse).
 func (p *PreviewHostnamePlan) Start(previewID, hostname, distributionDomain string) {
 	p.mu.Lock()
-	if got := p.started[previewID]; got != nil && got.hostname == hostname {
+	if got := p.started[previewID]; got != nil && got.hostname == hostname && !got.refused {
 		p.mu.Unlock()
 		return
 	}
@@ -525,6 +584,22 @@ func (p *PreviewHostnamePlan) Start(previewID, hostname, distributionDomain stri
 		defer close(pending.done)
 		pending.result = p.hostnames.Activate(p.ctx, previewID, hostname, distributionDomain)
 	}()
+}
+
+// Refuse records that the distribution of previewID, which the plan wired at
+// hostname, couldn't be given it, for why: Wait then has that as its result.
+// It is a no-op for a preview the plan didn't wire, or whose activation
+// already started.
+func (p *PreviewHostnamePlan) Refuse(previewID, hostname string, why error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.decided[previewID] == nil || p.started[previewID] != nil {
+		return
+	}
+	done := make(chan struct{})
+	close(done)
+	p.started[previewID] = &pendingHostname{hostname: hostname, done: done, refused: true,
+		result: HostnameResult{Err: fmt.Errorf("%w (%w)", ErrAliasRefused, why)}}
 }
 
 // Pending reports whether an activation of previewID's hostname started.

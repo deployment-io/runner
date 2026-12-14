@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -417,9 +418,9 @@ var testAlias = &PreviewHostname{Hostname: testHostname, CertificateArn: testCer
 func TestStaticPreviewDistributionCreatedWithItsAlias(t *testing.T) {
 	in := StaticPreviewDeployInput{OrgID: "o", PreviewID: "p1", Region: "us-east-1", IsSPA: true, Alias: testAlias}
 	fake := &fakeCloudfront{}
-	_, aliased, err := deployAliasedPreviewDistribution(fake, in, aws.String("o-p1.s3.amazonaws.com"), io.Discard)
-	if err != nil || !aliased {
-		t.Fatalf("aliased %v, err %v", aliased, err)
+	_, aliasErr, err := deployAliasedPreviewDistribution(fake, in, aws.String("o-p1.s3.amazonaws.com"), io.Discard)
+	if err != nil || aliasErr != nil {
+		t.Fatalf("alias err %v, err %v", aliasErr, err)
 	}
 	if got := aliasOf(fake.createdDist); got != "1:"+testHostname {
 		t.Errorf("aliases = %s", got)
@@ -428,9 +429,10 @@ func TestStaticPreviewDistributionCreatedWithItsAlias(t *testing.T) {
 
 	fake = &fakeCloudfront{createErrs: []error{&cloudfrontTypes.CNAMEAlreadyExists{Message: aws.String("taken")}}}
 	var logs syncBuffer
-	dist, aliased, err := deployAliasedPreviewDistribution(fake, in, aws.String("o-p1.s3.amazonaws.com"), &logs)
-	if err != nil || aliased || dist == nil {
-		t.Fatalf("CNAMEAlreadyExists: dist %v, aliased %v, err %v", dist, aliased, err)
+	dist, aliasErr, err := deployAliasedPreviewDistribution(fake, in, aws.String("o-p1.s3.amazonaws.com"), &logs)
+	var taken *cloudfrontTypes.CNAMEAlreadyExists
+	if err != nil || !errors.As(aliasErr, &taken) || dist == nil {
+		t.Fatalf("CNAMEAlreadyExists: dist %v, alias err %v, err %v", dist, aliasErr, err)
 	}
 	if fake.distCreates != 2 || fake.createdDist.Aliases != nil || fake.createdDist.ViewerCertificate != nil {
 		t.Errorf("creates %d, last aliases %s, certificate %+v", fake.distCreates, aliasOf(fake.createdDist), fake.createdDist.ViewerCertificate)
@@ -452,9 +454,9 @@ func TestStaticPreviewDistributionReconcileAlias(t *testing.T) {
 	in := StaticPreviewDeployInput{PreviewID: "p1", ExistingDistID: "E1", IsSPA: true, Alias: testAlias}
 
 	fake := &fakeCloudfront{distETag: "etag-7", distConfig: withAliases("old.example.com")}
-	_, aliased, err := deployAliasedPreviewDistribution(fake, in, nil, io.Discard)
-	if err != nil || !aliased || len(fake.updates) != 1 {
-		t.Fatalf("aliased %v, err %v, updates %d", aliased, err, len(fake.updates))
+	_, aliasErr, err := deployAliasedPreviewDistribution(fake, in, nil, io.Discard)
+	if err != nil || aliasErr != nil || len(fake.updates) != 1 {
+		t.Fatalf("alias err %v, err %v, updates %d", aliasErr, err, len(fake.updates))
 	}
 	if got := aliasOf(fake.updates[0].DistributionConfig); got != "2:old.example.com,"+testHostname {
 		t.Errorf("aliases = %s", got)
@@ -465,8 +467,8 @@ func TestStaticPreviewDistributionReconcileAlias(t *testing.T) {
 	fake = &fakeCloudfront{distConfig: withAliases(testHostname)}
 	fake.distConfig.ViewerCertificate = &cloudfrontTypes.ViewerCertificate{ACMCertificateArn: aws.String(testCertArn),
 		SSLSupportMethod: cloudfrontTypes.SSLSupportMethodSniOnly, MinimumProtocolVersion: cloudfrontTypes.MinimumProtocolVersionTLSv122021}
-	if _, aliased, err := deployAliasedPreviewDistribution(fake, in, nil, io.Discard); err != nil || !aliased || len(fake.updates) != 0 {
-		t.Errorf("already aliased: aliased %v, err %v, updates %d", aliased, err, len(fake.updates))
+	if _, aliasErr, err := deployAliasedPreviewDistribution(fake, in, nil, io.Discard); err != nil || aliasErr != nil || len(fake.updates) != 0 {
+		t.Errorf("already aliased: alias err %v, err %v, updates %d", aliasErr, err, len(fake.updates))
 	}
 
 	// No hostname this time: the alias stays.
@@ -474,16 +476,17 @@ func TestStaticPreviewDistributionReconcileAlias(t *testing.T) {
 	fake.distConfig.CustomErrorResponses = nil
 	noAlias := in
 	noAlias.Alias = nil
-	if _, aliased, err := deployAliasedPreviewDistribution(fake, noAlias, nil, io.Discard); err != nil || aliased || len(fake.updates) != 1 ||
+	if _, aliasErr, err := deployAliasedPreviewDistribution(fake, noAlias, nil, io.Discard); err != nil || aliasErr != nil || len(fake.updates) != 1 ||
 		aliasOf(fake.updates[0].DistributionConfig) != "1:"+testHostname {
-		t.Errorf("no hostname: aliased %v, err %v, updates %+v", aliased, err, fake.updates)
+		t.Errorf("no hostname: alias err %v, err %v, updates %+v", aliasErr, err, fake.updates)
 	}
 
 	// Refused: the routing still updated, without the alias.
 	fake = &fakeCloudfront{distConfig: distConfig(nil, nil), updateErrs: []error{&cloudfrontTypes.CNAMEAlreadyExists{Message: aws.String("taken")}}}
-	_, aliased, err = deployAliasedPreviewDistribution(fake, in, nil, io.Discard)
-	if err != nil || aliased || len(fake.updates) != 2 || !hasSPAResponses(fake.updates[1].DistributionConfig) {
-		t.Errorf("refused: aliased %v, err %v, updates %d", aliased, err, len(fake.updates))
+	_, aliasErr, err = deployAliasedPreviewDistribution(fake, in, nil, io.Discard)
+	var taken *cloudfrontTypes.CNAMEAlreadyExists
+	if err != nil || !errors.As(aliasErr, &taken) || len(fake.updates) != 2 || !hasSPAResponses(fake.updates[1].DistributionConfig) {
+		t.Errorf("refused: alias err %v, err %v, updates %d", aliasErr, err, len(fake.updates))
 	}
 }
 
@@ -504,7 +507,8 @@ func TestWebPreviewDistributionAlias(t *testing.T) {
 		cf := &fakeWebCloudFront{createErrs: []error{&cloudfrontTypes.CNAMEAlreadyExists{Message: aws.String("taken")}}}
 		deps := webDeps(t, &fakeWebStore{}, cf, nil)
 		d, err := ensureWebPreviewDistribution(context.Background(), deps, target, io.Discard)
-		if err != nil || d.aliased || d.domain != "d123.cloudfront.net" || len(cf.creates) != 2 || cf.creates[1].DistributionConfig.Aliases != nil {
+		var taken *cloudfrontTypes.CNAMEAlreadyExists
+		if err != nil || d.aliased || !errors.As(d.aliasErr, &taken) || d.domain != "d123.cloudfront.net" || len(cf.creates) != 2 || cf.creates[1].DistributionConfig.Aliases != nil {
 			t.Errorf("d %+v, err %v, creates %d", d, err, len(cf.creates))
 		}
 	})
@@ -531,7 +535,8 @@ func TestWebPreviewDistributionAlias(t *testing.T) {
 		// Refused: logged, the distribution kept as it is.
 		cf.config, cf.updateErr = &cloudfrontTypes.DistributionConfig{}, &cloudfrontTypes.CNAMEAlreadyExists{Message: aws.String("taken")}
 		var logs syncBuffer
-		if d, err := ensureWebPreviewDistribution(context.Background(), deps, reused, &logs); err != nil || d.aliased || d.domain != "d9.cloudfront.net" {
+		var taken *cloudfrontTypes.CNAMEAlreadyExists
+		if d, err := ensureWebPreviewDistribution(context.Background(), deps, reused, &logs); err != nil || d.aliased || !errors.As(d.aliasErr, &taken) || d.domain != "d9.cloudfront.net" {
 			t.Errorf("refused: d %+v, err %v", d, err)
 		}
 		if !strings.Contains(logs.String(), "it keeps its cloudfront.net domain") {
@@ -632,6 +637,183 @@ func TestStaticSitePreviewServedAtItsHostname(t *testing.T) {
 	deps.Record.probeServed(testHostname, token)
 	if got, _ := deps.Record.pendingProbe("d2.cloudfront.net"); got != "" {
 		t.Errorf("cloudfront probe still pending: %q", got)
+	}
+}
+
+// In a stack round, a preview the plan wired at its hostname whose
+// distribution CloudFront refuses it (a site's reservation or deploy, a
+// backend's new or reused distribution) has that refusal as its activation's
+// result; one the plan didn't wire records nothing.
+func TestPreviewHostnamePlanRefusedAlias(t *testing.T) {
+	const previewID = "64f0c0ffee0123456789abcd"
+	taken := &cloudfrontTypes.CNAMEAlreadyExists{Message: aws.String("taken")}
+	siteDeps := func(t *testing.T) (DeployStaticSitePreviewDeps, StaticSitePreviewPlan) {
+		store := &fakeWebStore{existing: PreviewState{Hostname: testHostname, CertificateDomain: testCertDomain}}
+		var builds [][]string
+		deps := stackSiteDeps(t, store, task_previews.StaticSiteBuildSettingsReplyV1{}, &builds)
+		deps.Record = NewPreviewRecord(nil, io.Discard)
+		plan, err := PlanStaticSitePreview(deps, "0-acme/web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return deps, plan
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, hostnames *PreviewHostnames, plan *PreviewHostnamePlan) error
+	}{
+		{name: "site reserved", run: func(t *testing.T, hostnames *PreviewHostnames, plan *PreviewHostnamePlan) error {
+			cloud := installFakeStaticCloud(t)
+			reservePreviewDist = func(in StaticPreviewDeployInput, _ io.Writer) (StaticPreviewDeployResult, error) {
+				cloud.reserves = append(cloud.reserves, in)
+				return StaticPreviewDeployResult{DistributionID: "E1", DomainName: "d1.cloudfront.net", AliasErr: taken}, nil
+			}
+			deps, p := siteDeps(t)
+			deps.Hostnames, deps.HostnamePlan = hostnames, plan
+			_, err := ReserveStaticSitePreview(context.Background(), deps, p)
+			return err
+		}},
+		{name: "site deployed", run: func(t *testing.T, hostnames *PreviewHostnames, plan *PreviewHostnamePlan) error {
+			cloud := installFakeStaticCloud(t)
+			deployStaticPreview = func(in StaticPreviewDeployInput, _ io.Writer) (StaticPreviewDeployResult, error) {
+				cloud.deploys = append(cloud.deploys, in)
+				return StaticPreviewDeployResult{DistributionID: "E2", DomainName: "d2.cloudfront.net", AliasErr: taken, UploadedKeys: []string{"index.html"}}, nil
+			}
+			deps, p := siteDeps(t)
+			deps.Hostnames, deps.HostnamePlan = hostnames, plan
+			_, err := DeployStaticSitePreviewWith(context.Background(), deps, p, nil)
+			return err
+		}},
+		{name: "backend created", run: func(t *testing.T, hostnames *PreviewHostnames, plan *PreviewHostnamePlan) error {
+			cf := &fakeWebCloudFront{createErrs: []error{taken}}
+			deps := webDeps(t, &fakeWebStore{existing: PreviewState{Hostname: testHostname, CertificateDomain: testCertDomain}}, cf,
+				func(context.Context, WebServicePreviewDeployInput) (WebServicePreviewDeployOutput, error) {
+					return WebServicePreviewDeployOutput{LoadBalancerDNS: "alb-x.elb.amazonaws.com"}, nil
+				})
+			deps.Hostnames, deps.HostnamePlan = hostnames, plan
+			_, err := DeployWebServicePreview(context.Background(), deps, "1-acme/api")
+			return err
+		}},
+		{name: "backend reused", run: func(t *testing.T, hostnames *PreviewHostnames, plan *PreviewHostnamePlan) error {
+			cf := &fakeWebCloudFront{config: &cloudfrontTypes.DistributionConfig{}, updateErr: taken}
+			existing := PreviewState{Hostname: testHostname, CertificateDomain: testCertDomain, CloudFrontDistributionID: "E9", CloudFrontDomainName: "d9.cloudfront.net"}
+			deps := webDeps(t, &fakeWebStore{existing: existing}, cf,
+				func(context.Context, WebServicePreviewDeployInput) (WebServicePreviewDeployOutput, error) {
+					return WebServicePreviewDeployOutput{LoadBalancerDNS: "alb-x.elb.amazonaws.com"}, nil
+				})
+			deps.Hostnames, deps.HostnamePlan = hostnames, plan
+			_, err := DeployWebServicePreview(context.Background(), deps, "1-acme/api")
+			return err
+		}},
+	} {
+		for _, wired := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, wired %v", tc.name, wired), func(t *testing.T) {
+				f := issuedFakes()
+				hostnames := f.hostnames(io.Discard)
+				plan := NewPreviewHostnamePlan(context.Background(), hostnames)
+				if wired {
+					plan.Decide(previewID, testAlias)
+				}
+				if err := tc.run(t, hostnames, plan); err != nil {
+					t.Fatal(err)
+				}
+				hostname, res, ok := plan.Wait(previewID)
+				if !wired {
+					if ok {
+						t.Errorf("unwired: recorded %s %+v", hostname, res)
+					}
+					return
+				}
+				var cname *cloudfrontTypes.CNAMEAlreadyExists
+				if !ok || hostname != testHostname || res.Answered || res.Written || !errors.Is(res.Err, ErrAliasRefused) || !errors.As(res.Err, &cname) {
+					t.Errorf("ok %v, hostname %s, result %+v", ok, hostname, res)
+				}
+				if len(f.hostReports) != 0 {
+					t.Errorf("reported %v for a refused alias", f.hostReports)
+				}
+			})
+		}
+	}
+}
+
+// The tool's publish_dir deploy doesn't wait for its hostname: the call
+// returns the cloudfront.net URL at once while the activation runs in the
+// background until the agent run ends, records both hosts once the hostname
+// answers, and a later deploy then returns https://<hostname>.
+func TestAgentBuiltStaticPreviewActivatesInTheBackground(t *testing.T) {
+	cloud := installFakeStaticCloud(t)
+	deployStaticPreview = func(in StaticPreviewDeployInput, _ io.Writer) (StaticPreviewDeployResult, error) {
+		cloud.deploys = append(cloud.deploys, in)
+		return StaticPreviewDeployResult{DistributionID: "E2", DomainName: "d2.cloudfront.net", Aliased: in.Alias != nil,
+			UploadedKeys: []string{"assets/app.js", "index.html"}}, nil
+	}
+	f := issuedFakes()
+	store := &fakeWebStore{existing: PreviewState{Hostname: testHostname, CertificateDomain: testCertDomain}}
+	var builds [][]string
+	deps := stackSiteDeps(t, store, task_previews.StaticSiteBuildSettingsReplyV1{}, &builds)
+	writeTree(t, filepath.Join(deps.WorkDirHost, "0-acme", "web", "dist"), map[string]string{"index.html": "<h1>web</h1>"})
+	deps.Record = NewPreviewRecord(nil, io.Discard)
+	deps.Hostnames = f.hostnames(io.Discard)
+	release, probing := make(chan struct{}), make(chan struct{}, 1)
+	deps.Hostnames.Answers = func(ctx context.Context, _ string) error {
+		select {
+		case probing <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	tool := newPreviewBuilds()
+	defer tool.stop()
+	call := func() deployStaticSitePreviewResult {
+		t.Helper()
+		done := make(chan string, 1)
+		go func() {
+			out, err := handleDeployStaticSitePreview(context.Background(), deps, tool, json.RawMessage(`{"publish_dir":"0-acme/web/dist"}`))
+			if err != nil {
+				t.Error(err)
+			}
+			done <- out
+		}()
+		select {
+		case out := <-done:
+			var res deployStaticSitePreviewResult
+			if err := json.Unmarshal([]byte(out), &res); err != nil {
+				t.Fatalf("%s: %v", out, err)
+			}
+			return res
+		case <-time.After(5 * time.Second):
+			t.Fatal("the tool call waited for the hostname")
+			return deployStaticSitePreviewResult{}
+		}
+	}
+	if got := call(); got.URL != "https://d2.cloudfront.net" {
+		t.Fatalf("first call URL = %s, want the cloudfront.net URL", got.URL)
+	}
+	<-probing
+	if hosts := strings.Join(deps.Record.Hosts(), ","); hosts != "d2.cloudfront.net" {
+		t.Errorf("record hosts before the hostname answered = %s", hosts)
+	}
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for strings.Join(deps.Record.Hosts(), ",") != "d2.cloudfront.net,"+testHostname {
+		if time.Now().After(deadline) {
+			t.Fatalf("record hosts = %v, want both once the hostname answered", deps.Record.Hosts())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := call(); got.URL != "https://"+testHostname {
+		t.Errorf("later call URL = %s, want the hostname", got.URL)
+	}
+	if len(f.hostReports) != 1 {
+		t.Errorf("hostname reports = %v, want one", f.hostReports)
+	}
+	if probe, _ := deps.Record.pendingProbe(testHostname); probe != "assets/app.js" {
+		t.Errorf("hostname probe = %q, want the distribution's", probe)
 	}
 }
 

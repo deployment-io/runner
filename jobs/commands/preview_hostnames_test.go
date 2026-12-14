@@ -64,8 +64,9 @@ type fakeHostnameServer struct {
 	reports []string // "<preview>|<hostname>|<distribution domain>"
 	cert    acmTypes.CertificateStatus
 	// notWritten are the hostnames deployment-server doesn't write; silent
-	// those that never answer.
+	// those that never answer; reportErr fails the report of a hostname.
 	notWritten, silent map[string]bool
+	reportErr          map[string]error
 }
 
 func (s *fakeHostnameServer) record(call string) {
@@ -90,7 +91,7 @@ func (s *fakeHostnameServer) hostnames() *agenttools.PreviewHostnames {
 			s.mu.Lock()
 			s.reports = append(s.reports, previewID+"|"+hostname+"|"+domain)
 			s.mu.Unlock()
-			return !s.notWritten[hostname], nil
+			return !s.notWritten[hostname] && s.reportErr[hostname] == nil, s.reportErr[hostname]
 		},
 		Answers: func(_ context.Context, url string) error {
 			if s.silent[strings.TrimPrefix(url, "https://")] {
@@ -119,7 +120,8 @@ func hostnamed(hostname string) agenttools.PreviewState {
 // today's cloudfront.net value. A preview that answers at its hostname is
 // served there (QA and its event name it, the verify tools accept both
 // hosts); one that doesn't keeps its cloudfront.net URL — but a preview wired
-// at its hostname whose record was written fails its deploy.
+// at its hostname that isn't served there, for any reason, fails its deploy
+// naming why.
 func TestQAStackHostnames(t *testing.T) {
 	const (
 		webHost = "https://" + webHostname
@@ -135,11 +137,14 @@ func TestQAStackHostnames(t *testing.T) {
 		notWritten map[string]bool
 		silent     map[string]bool
 		refused    map[string]bool
+		reportErr  map[string]error
+		ensureErr  map[string]error
 		// wantSiteVar and wantOrigins are the wired variables; wantWeb and
-		// wantAPI the QA_PREVIEWS URLs ("" for a failed preview: wantAPIErr).
+		// wantAPI the QA_PREVIEWS URLs ("" for a failed preview: wantWebErr,
+		// wantAPIErr).
 		wantSiteVar, wantOrigins string
 		wantWeb, wantAPI         string
-		wantAPIErr               string
+		wantWebErr, wantAPIErr   string
 		wantReports              []string
 		wantNoCalls              bool
 	}{
@@ -150,26 +155,44 @@ func TestQAStackHostnames(t *testing.T) {
 			cert: acmTypes.CertificateStatusIssued, wantSiteVar: apiCF + "/v1", wantOrigins: webCF, wantWeb: webCF, wantAPI: apiCF, wantNoCalls: true},
 		{name: "a site without a certificate domain", ensured: map[string]agenttools.PreviewState{"0-web": {Hostname: webHostname}, "1-api": hostnamed(apiHostname)},
 			cert: acmTypes.CertificateStatusIssued, wantSiteVar: apiCF + "/v1", wantOrigins: webCF, wantWeb: webCF, wantAPI: apiCF, wantNoCalls: true},
+		// The backend's record can't be looked up before the deploy, so the
+		// stack isn't wired; its deploy's own lookup then finds its hostname,
+		// but neither preview is served at one.
+		{name: "a backend's lookup fails", ensured: both, cert: acmTypes.CertificateStatusIssued, ensureErr: map[string]error{"1-api": errors.New("connection reset")},
+			wantSiteVar: apiCF + "/v1", wantOrigins: webCF, wantWeb: webCF, wantAPI: apiCF, wantNoCalls: true},
+		{name: "a site's lookup fails", ensured: both, cert: acmTypes.CertificateStatusIssued, ensureErr: map[string]error{"0-web": errors.New("connection reset")},
+			wantSiteVar: apiCF + "/v1", wantOrigins: webCF, wantWeb: webCF, wantAPI: apiCF, wantNoCalls: true},
 		{name: "certificate pending", ensured: both, cert: acmTypes.CertificateStatusPendingValidation,
 			wantSiteVar: apiCF + "/v1", wantOrigins: webCF, wantWeb: webCF, wantAPI: apiCF},
 		{name: "wired, the backend never answers", ensured: both, cert: acmTypes.CertificateStatusIssued, silent: map[string]bool{apiHostname: true},
 			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantWeb: webHost, wantAPIErr: apiHost + " did not answer within 10 minutes",
 			wantReports: []string{"backend-1-api|" + apiHostname + "|b-1-api.cloudfront.net", "site-0-web|" + webHostname + "|s-0-web.cloudfront.net"}},
 		{name: "wired, the backend's record not written", ensured: both, cert: acmTypes.CertificateStatusIssued, notWritten: map[string]bool{apiHostname: true},
-			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantWeb: webHost, wantAPI: apiCF,
+			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantWeb: webHost, wantAPIErr: apiHost + " isn't served: deployment-server didn't write its DNS record",
+			wantReports: []string{"backend-1-api|" + apiHostname + "|b-1-api.cloudfront.net", "site-0-web|" + webHostname + "|s-0-web.cloudfront.net"}},
+		{name: "wired, the backend's report fails", ensured: both, cert: acmTypes.CertificateStatusIssued, reportErr: map[string]error{apiHostname: errors.New("i/o timeout")},
+			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantWeb: webHost, wantAPIErr: apiHost + " isn't served: reporting it to deployment-server failed: i/o timeout",
 			wantReports: []string{"backend-1-api|" + apiHostname + "|b-1-api.cloudfront.net", "site-0-web|" + webHostname + "|s-0-web.cloudfront.net"}},
 		{name: "wired, CloudFront refuses the backend's alias", ensured: both, cert: acmTypes.CertificateStatusIssued, refused: map[string]bool{"1-api": true},
-			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantWeb: webHost, wantAPI: apiCF,
+			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantWeb: webHost,
+			wantAPIErr:  apiHost + " isn't served: its CloudFront distribution couldn't be given the hostname (CNAMEAlreadyExists: taken)",
 			wantReports: []string{"site-0-web|" + webHostname + "|s-0-web.cloudfront.net"}},
+		{name: "wired, CloudFront refuses the site's alias", ensured: both, cert: acmTypes.CertificateStatusIssued, refused: map[string]bool{"0-web": true},
+			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantAPI: apiHost,
+			wantWebErr:  webHost + " isn't served: its CloudFront distribution couldn't be given the hostname (CNAMEAlreadyExists: taken)",
+			wantReports: []string{"backend-1-api|" + apiHostname + "|b-1-api.cloudfront.net"}},
+		{name: "wired, the site never answers", ensured: both, cert: acmTypes.CertificateStatusIssued, silent: map[string]bool{webHostname: true},
+			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantAPI: apiHost, wantWebErr: webHost + " did not answer within 10 minutes",
+			wantReports: []string{"backend-1-api|" + apiHostname + "|b-1-api.cloudfront.net", "site-0-web|" + webHostname + "|s-0-web.cloudfront.net"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			shortHostnameWaits(t)
 			rpc := recordTaskEvents(t)
 			f := &fakeStackOps{sites: map[string]string{"0-web": "web"}, backends: map[string]string{"1-api": "api"},
 				links:   []task_previews.StackLinkV1{webLink(urlVar("VITE_API_URL", "/v1"), originVar("CORS_ORIGINS", ","))},
-				ensured: tc.ensured, refused: tc.refused}
+				ensured: tc.ensured, refused: tc.refused, ensureErr: tc.ensureErr}
 			stage, _, specs := stackStage(t, []string{"web", "api"}, []string{"0-web"}, []string{"1-api"}, f)
-			server := &fakeHostnameServer{cert: tc.cert, notWritten: tc.notWritten, silent: tc.silent}
+			server := &fakeHostnameServer{cert: tc.cert, notWritten: tc.notWritten, silent: tc.silent, reportErr: tc.reportErr}
 			stage.hostnames = server.hostnames()
 			jobs.SetParameterValue(stage.parameters, parameters_enums.JobID, "job-qa")
 			stage.eventRound = 1
@@ -183,7 +206,8 @@ func TestQAStackHostnames(t *testing.T) {
 				t.Errorf("CORS_ORIGINS = %s, want %s", got, tc.wantOrigins)
 			}
 			previews := qaPreviews(t, (*specs)[0])
-			if previews[0].URL != tc.wantWeb || previews[1].URL != tc.wantAPI || !strings.HasSuffix(previews[1].Error, tc.wantAPIErr) {
+			if previews[0].URL != tc.wantWeb || previews[1].URL != tc.wantAPI || !strings.HasSuffix(previews[0].Error, tc.wantWebErr) ||
+				!strings.HasSuffix(previews[1].Error, tc.wantAPIErr) || (tc.wantWebErr == "") != (previews[0].Error == "") || (tc.wantAPIErr == "") != (previews[1].Error == "") {
 				t.Errorf("QA_PREVIEWS = %+v", previews)
 			}
 			if tc.wantAPI != "" && previews[1].HealthURL != tc.wantAPI+"/healthz" {
@@ -199,6 +223,9 @@ func TestQAStackHostnames(t *testing.T) {
 			wantEvents := map[string]string{"site": tc.wantWeb, "backend": tc.wantAPI}
 			if tc.wantAPIErr != "" {
 				wantEvents["backend"] = tc.wantAPIErr
+			}
+			if tc.wantWebErr != "" {
+				wantEvents["site"] = tc.wantWebErr
 			}
 			for kind, want := range wantEvents {
 				if !strings.HasSuffix(urls[kind], want) {

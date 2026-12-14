@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -17,7 +18,9 @@ import (
 // certificate is ISSUED when the round decides, before anything is built.
 // Each site is then built to call its backends at https://<backend hostname>
 // and each backend allows https://<site hostname>; otherwise the whole stack
-// keeps its cloudfront.net wiring and URLs. A preview outside the stack uses
+// keeps its cloudfront.net wiring and URLs, and none of it is served at a
+// hostname. A wired preview not served at its hostname, for whatever reason,
+// fails its deploy. A preview outside the stack uses
 // its hostname on its own (agenttools.PreviewHostnames.Choose). Every
 // preview's hostname is activated in the background as soon as its
 // distribution carries it, and the round waits for them all together
@@ -43,8 +46,10 @@ type ensuredPreview struct {
 
 // decideHostnames decides whether the round's stack is hostname-wired and
 // fixes, on the round's plan, the hostname of each of its previews: theirs
-// when it is, none when it isn't. With no hostname or certificate domain on a
-// record, nothing is asked of IAM or ACM.
+// when it is. When it isn't, none of them is served at a hostname
+// (withoutHostnames) — one whose record couldn't be looked up included, so its
+// deploy's own lookup doesn't choose one. With no hostname or certificate
+// domain on a record, nothing is asked of IAM or ACM.
 func (r *qaStackRound) decideHostnames() {
 	plan := r.siteDeps.HostnamePlan
 	members := r.stackMembers()
@@ -68,17 +73,27 @@ func (r *qaStackRound) decideHostnames() {
 		arn = r.siteDeps.Hostnames.IssuedCertificate(r.ctx, domain)
 		wired = arn != ""
 	}
-	for _, e := range ensured {
-		if !wired {
-			plan.Decide(e.previewID, nil)
-			continue
+	if !wired {
+		for _, m := range members {
+			m.noHostname = true
 		}
+		return
+	}
+	for _, e := range ensured {
 		e.preview.hostname = e.state.Hostname
 		plan.Decide(e.previewID, &agenttools.PreviewHostname{Hostname: e.state.Hostname, CertificateArn: arn})
 	}
-	if wired {
-		io.WriteString(r.stage.logsWriter, fmt.Sprintf("%s: the previews are wired at their hostnames\n", r.label))
+	io.WriteString(r.stage.logsWriter, fmt.Sprintf("%s: the previews are wired at their hostnames\n", r.label))
+}
+
+// siteDepsFor is the round's site deps for a deploy of site: without
+// hostnames for a stack member of a round not wired at them.
+func (r *qaStackRound) siteDepsFor(site *qaStackPreview) agenttools.DeployStaticSitePreviewDeps {
+	deps := r.siteDeps
+	if site.noHostname {
+		deps.Hostnames, deps.HostnamePlan = nil, nil
 	}
+	return deps
 }
 
 // ensureStack finds or creates the record of each of members; false when one
@@ -136,17 +151,19 @@ func (r *qaStackRound) stackMembers() []*qaStackPreview {
 }
 
 // awaitHostname reports whether the deployed preview p (previewID) waits for
-// its hostname, marking it so.
+// its hostname, marking it so: one whose activation started, and every one
+// the stack is wired at, whether or not its distribution took the hostname.
 func (r *qaStackRound) awaitHostname(p *qaStackPreview, previewID string) bool {
-	p.awaitsHostname = r.siteDeps.HostnamePlan.Pending(previewID)
+	p.awaitsHostname = p.hostname != "" || r.siteDeps.HostnamePlan.Pending(previewID)
 	return p.awaitsHostname
 }
 
 // finishHostnames waits for the hostname of every deployed preview that
 // awaits one, backends first: one that answered is used from now on (its
-// event and QA name it); one that didn't keeps its cloudfront.net URL —
-// unless it is wired at its hostname and deployment-server wrote its record,
-// and then its deploy failed. Only a user stop is an error.
+// event and QA name it). One that isn't served at its hostname keeps its
+// cloudfront.net URL — unless the stack is wired at its hostname, and then
+// its deploy failed, for why (wiredHostnameError): its peers were built
+// against that hostname. Only a user stop is an error.
 func (r *qaStackRound) finishHostnames() error {
 	for _, backend := range r.backends {
 		if backend.err == "" && backend.awaitsHostname {
@@ -166,7 +183,10 @@ func (r *qaStackRound) finishHostnames() error {
 }
 
 func (r *qaStackRound) finishHostname(p *qaStackPreview, kind, previewID string) error {
-	hostname, res, _ := r.siteDeps.HostnamePlan.Wait(previewID)
+	hostname, res, ok := r.siteDeps.HostnamePlan.Wait(previewID)
+	if !ok {
+		hostname, res = p.hostname, agenttools.HostnameResult{Err: agenttools.ErrAliasRefused}
+	}
 	if r.stage.stopped() {
 		return types.ErrJobStoppedByUser
 	}
@@ -185,8 +205,8 @@ func (r *qaStackRound) finishHostname(p *qaStackPreview, kind, previewID string)
 		r.siteDeps.Record.ShareProbe(p.url, hostURL)
 		p.url = hostURL
 		io.WriteString(r.stage.logsWriter, fmt.Sprintf("%s: %s is served at %s\n", r.label, what, hostURL))
-	case p.hostname != "" && res.Written:
-		r.failHostname(p, kind, res.Err)
+	case p.hostname != "":
+		r.failHostname(p, kind, wiredHostnameError(p.hostname, res))
 		return nil
 	default:
 		io.WriteString(r.stage.logsWriter, fmt.Sprintf("%s: %s keeps %s\n", r.label, what, p.url))
@@ -202,6 +222,34 @@ func (r *qaStackRound) finishHostname(p *qaStackPreview, kind, previewID string)
 		r.startProbe(p)
 	}
 	return nil
+}
+
+// emitAwaitingBackends emits the event of every deployed backend still
+// awaiting its hostname, at its cloudfront.net URL and without waiting for
+// it: the round ends (a failed backend of an all-or-nothing round) before it
+// collects its hostnames.
+func (r *qaStackRound) emitAwaitingBackends() {
+	for _, backend := range r.backends {
+		if backend.err == "" && backend.awaitsHostname {
+			backend.awaitsHostname = false
+			r.stage.emitPreviewDeploy(previewDeployResult{repo: r.stage.entryName(backend.repository), kind: qaPreviewBackend, url: backend.url, details: backend.details})
+		}
+	}
+}
+
+// wiredHostnameError is why a preview wired at hostname isn't served there,
+// as res ended: it didn't answer in time ("https://<hostname> did not answer
+// within 10 minutes"), or its distribution didn't take the hostname, or
+// deployment-server didn't write its record or couldn't be told it.
+func wiredHostnameError(hostname string, res agenttools.HostnameResult) error {
+	if res.Written && res.Err != nil {
+		return res.Err
+	}
+	reason := res.Err
+	if reason == nil {
+		reason = errors.New("it didn't answer")
+	}
+	return fmt.Errorf("https://%s isn't served: %w", hostname, reason)
 }
 
 // failHostname fails the deploy of p, wired at its hostname, which didn't
