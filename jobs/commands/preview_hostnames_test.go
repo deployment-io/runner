@@ -165,7 +165,7 @@ func TestQAStackHostnames(t *testing.T) {
 		{name: "certificate pending", ensured: both, cert: acmTypes.CertificateStatusPendingValidation,
 			wantSiteVar: apiCF + "/v1", wantOrigins: webCF, wantWeb: webCF, wantAPI: apiCF},
 		{name: "wired, the backend never answers", ensured: both, cert: acmTypes.CertificateStatusIssued, silent: map[string]bool{apiHostname: true},
-			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantWeb: webHost, wantAPIErr: apiHost + " did not answer within 10 minutes",
+			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantWeb: webHost, wantAPIErr: apiHost + " did not answer within 25 minutes (last try: no such host)",
 			wantReports: []string{"backend-1-api|" + apiHostname + "|b-1-api.cloudfront.net", "site-0-web|" + webHostname + "|s-0-web.cloudfront.net"}},
 		{name: "wired, the backend's record not written", ensured: both, cert: acmTypes.CertificateStatusIssued, notWritten: map[string]bool{apiHostname: true},
 			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantWeb: webHost, wantAPIErr: apiHost + " isn't served: deployment-server didn't write its DNS record",
@@ -182,7 +182,7 @@ func TestQAStackHostnames(t *testing.T) {
 			wantWebErr:  webHost + " isn't served: its CloudFront distribution couldn't be given the hostname (CNAMEAlreadyExists: taken)",
 			wantReports: []string{"backend-1-api|" + apiHostname + "|b-1-api.cloudfront.net"}},
 		{name: "wired, the site never answers", ensured: both, cert: acmTypes.CertificateStatusIssued, silent: map[string]bool{webHostname: true},
-			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantAPI: apiHost, wantWebErr: webHost + " did not answer within 10 minutes",
+			wantSiteVar: apiHost + "/v1", wantOrigins: webHost, wantAPI: apiHost, wantWebErr: webHost + " did not answer within 25 minutes (last try: no such host)",
 			wantReports: []string{"backend-1-api|" + apiHostname + "|b-1-api.cloudfront.net", "site-0-web|" + webHostname + "|s-0-web.cloudfront.net"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

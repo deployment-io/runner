@@ -239,7 +239,7 @@ func (r *qaStackRound) emitAwaitingBackends() {
 
 // wiredHostnameError is why a preview wired at hostname isn't served there,
 // as res ended: it didn't answer in time ("https://<hostname> did not answer
-// within 10 minutes"), or its distribution didn't take the hostname, or
+// within 25 minutes (last try: <error>)"), or its distribution didn't take the hostname, or
 // deployment-server didn't write its record or couldn't be told it.
 func wiredHostnameError(hostname string, res agenttools.HostnameResult) error {
 	if res.Written && res.Err != nil {

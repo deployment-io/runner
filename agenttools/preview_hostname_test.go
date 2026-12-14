@@ -8,10 +8,13 @@ import (
 	"io"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/acm"
@@ -49,6 +52,9 @@ type fakeHostnames struct {
 	// answerAfter is how many probes fail before one answers; -1 never.
 	answerAfter int
 	probes      int
+	// probeErr, when set, is the error of the failed probe number n (from 1);
+	// else "no such host".
+	probeErr func(n int) error
 }
 
 func (f *fakeHostnames) record(call string) {
@@ -114,6 +120,9 @@ func (f *fakeHostnames) hostnames(logs io.Writer) *PreviewHostnames {
 			defer f.mu.Unlock()
 			f.probes++
 			if f.answerAfter < 0 || f.probes <= f.answerAfter {
+				if f.probeErr != nil {
+					return f.probeErr(f.probes)
+				}
 				return errors.New("no such host")
 			}
 			return nil
@@ -135,6 +144,14 @@ func fastHostnameProbes(t *testing.T, limit time.Duration) {
 	interval, saved := PreviewHostnameProbeInterval, PreviewHostnameAnswerLimit
 	PreviewHostnameProbeInterval, PreviewHostnameAnswerLimit = time.Millisecond, limit
 	t.Cleanup(func() { PreviewHostnameProbeInterval, PreviewHostnameAnswerLimit = interval, saved })
+}
+
+// hostnameWaitLogStep makes a hostname still not answering logged every step.
+func hostnameWaitLogStep(t *testing.T, step time.Duration) {
+	t.Helper()
+	saved := PreviewHostnameWaitLogStep
+	PreviewHostnameWaitLogStep = step
+	t.Cleanup(func() { PreviewHostnameWaitLogStep = saved })
 }
 
 func summary(arn, domain string, status acmTypes.CertificateStatus) acmTypes.CertificateSummary {
@@ -290,7 +307,7 @@ func TestActivatePreviewHostname(t *testing.T) {
 		{name: "report failed: never probed", fakes: &fakeHostnames{reportErr: errors.New("i/o timeout")},
 			wantErr: "i/o timeout", wantCalls: "report hostname"},
 		{name: "never answers", fakes: &fakeHostnames{written: true, answerAfter: -1},
-			want: HostnameResult{Written: true}, wantErr: "https://" + testHostname + " did not answer within 10 minutes", wantAtLeast: 3},
+			want: HostnameResult{Written: true}, wantErr: "https://" + testHostname + " did not answer within 25 minutes (last try: no such host)", wantAtLeast: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := tc.fakes
@@ -377,7 +394,7 @@ func TestPreviewHostnamePlanActivatesTogether(t *testing.T) {
 	}
 	for _, id := range []string{"p2", "p3"} {
 		hostname, res, ok := plan.Wait(id)
-		if !ok || !res.Written || res.Answered || res.Err == nil || res.Err.Error() != "https://"+hostname+" did not answer within 10 minutes" {
+		if !ok || !res.Written || res.Answered || res.Err == nil || res.Err.Error() != "https://"+hostname+" did not answer within 25 minutes (last try: no answer)" {
 			t.Errorf("%s = %s %+v, %v", id, hostname, res, ok)
 		}
 	}
@@ -907,6 +924,102 @@ func TestEnsurePreviewProductionServiceName(t *testing.T) {
 		}
 		if !reflect.DeepEqual(store.production, []string{"api", "api"}) || !reflect.DeepEqual(databases.production, []string{""}) {
 			t.Errorf("backend %q, database %q", store.production, databases.production)
+		}
+	})
+}
+
+var waitingLine = regexp.MustCompile(`Preview hostnames: https://` + regexp.QuoteMeta(testHostname) +
+	` isn't answering yet after (\d+) minutes \(last try: lookup failed on try (\d+)\); waiting up to 25 minutes\n`)
+
+// A hostname still not answering is logged every step with its latest
+// probe's error, and gives up naming that error, on one line, cut to 200
+// bytes; one that answers sooner, or whose context ends, logs no such line.
+func TestPreviewHostnameWait(t *testing.T) {
+	t.Run("answers on the third probe", func(t *testing.T) {
+		fastHostnameProbes(t, time.Second)
+		hostnameWaitLogStep(t, 500*time.Millisecond)
+		f := &fakeHostnames{written: true, answerAfter: 2}
+		var logs syncBuffer
+		if got := f.hostnames(&logs).Activate(context.Background(), "p1", testHostname, "d1.cloudfront.net"); !got.Answered || got.Err != nil {
+			t.Errorf("result = %+v", got)
+		}
+		if f.probes != 3 || strings.Contains(logs.String(), "isn't answering yet") {
+			t.Errorf("probes = %d, log = %q", f.probes, logs.String())
+		}
+	})
+
+	t.Run("never answers", func(t *testing.T) {
+		fastHostnameProbes(t, 90*time.Millisecond)
+		hostnameWaitLogStep(t, 20*time.Millisecond)
+		f := &fakeHostnames{written: true, answerAfter: -1,
+			probeErr: func(n int) error { return fmt.Errorf("lookup failed on try %d", n) }}
+		var logs syncBuffer
+		got := f.hostnames(&logs).Activate(context.Background(), "p1", testHostname, "d1.cloudfront.net")
+		f.mu.Lock()
+		probes := f.probes
+		f.mu.Unlock()
+		want := fmt.Sprintf("https://%s did not answer within 25 minutes (last try: lookup failed on try %d)", testHostname, probes)
+		if !got.Written || got.Answered || got.Err == nil || got.Err.Error() != want {
+			t.Fatalf("result = %+v, want error %q", got, want)
+		}
+		if !strings.Contains(logs.String(), "Preview hostnames: "+want+"\n") {
+			t.Errorf("log = %q", logs.String())
+		}
+		lines := waitingLine.FindAllStringSubmatch(logs.String(), -1)
+		if len(lines) == 0 || len(lines) > 4 || strings.Count(logs.String(), "isn't answering yet") != len(lines) {
+			t.Fatalf("waiting lines = %q in log %q", lines, logs.String())
+		}
+		lastTry := 0
+		for i, line := range lines {
+			minutes, _ := strconv.Atoi(line[1])
+			try, _ := strconv.Atoi(line[2])
+			if minutes != 5*(i+1) || try <= lastTry || try >= probes {
+				t.Errorf("line %d = %q (tries %d)", i, line[0], probes)
+			}
+			lastTry = try
+		}
+	})
+
+	t.Run("an error over lines and 200 bytes", func(t *testing.T) {
+		fastHostnameProbes(t, 10*time.Millisecond)
+		hostnameWaitLogStep(t, time.Hour)
+		long := "Get \"https://" + testHostname + "\":\r\nremote error:\ntls: " + strings.Repeat("é", 150)
+		f := &fakeHostnames{written: true, answerAfter: -1, probeErr: func(int) error { return errors.New(long) }}
+		got := f.hostnames(io.Discard).Activate(context.Background(), "p1", testHostname, "d1.cloudfront.net")
+		if got.Err == nil {
+			t.Fatal("no error")
+		}
+		const prefix, suffix = "did not answer within 25 minutes (last try: ", ")"
+		msg := got.Err.Error()
+		i := strings.Index(msg, prefix)
+		if i < 0 || !strings.HasSuffix(msg, suffix) {
+			t.Fatalf("error = %q", msg)
+		}
+		last := strings.TrimSuffix(msg[i+len(prefix):], suffix)
+		oneLine := strings.NewReplacer("\r\n", " ", "\n", " ").Replace(long)
+		if len(last) > 200 || len(last) < 199 || !strings.HasPrefix(oneLine, last) || !utf8.ValidString(last) || strings.ContainsAny(last, "\r\n") {
+			t.Errorf("last try = %q (%d bytes)", last, len(last))
+		}
+	})
+
+	t.Run("context cancelled mid-wait", func(t *testing.T) {
+		fastHostnameProbes(t, time.Minute)
+		hostnameWaitLogStep(t, time.Hour)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f := &fakeHostnames{written: true, answerAfter: -1, probeErr: func(n int) error {
+			if n == 3 {
+				cancel()
+			}
+			return errors.New("no such host")
+		}}
+		var logs syncBuffer
+		got := f.hostnames(&logs).Activate(ctx, "p1", testHostname, "d1.cloudfront.net")
+		if !got.Written || got.Answered || !errors.Is(got.Err, context.Canceled) {
+			t.Errorf("result = %+v", got)
+		}
+		if f.probes != 3 || strings.Contains(logs.String(), "did not answer") || strings.Contains(logs.String(), "isn't answering yet") {
+			t.Errorf("probes = %d, log = %q", f.probes, logs.String())
 		}
 	})
 }

@@ -15,8 +15,9 @@ package agenttools
 //  3. reports the hostname and the distribution's domain to deployment-server,
 //     which writes the hostname's DNS record and answers once it is live
 //     (Written);
-//  4. polls https://<hostname> until it answers over verified TLS, and then
-//     uses that URL.
+//  4. polls https://<hostname> until it answers over verified TLS, for at most
+//     25 minutes (a new CloudFront distribution serves its alias only once it
+//     has deployed to the edges), and then uses that URL.
 //
 // Anything that fails along the way is logged and the preview keeps its
 // cloudfront.net URL — except in a stack round wired at its hostnames, whose
@@ -36,6 +37,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/acm"
@@ -44,12 +46,17 @@ import (
 )
 
 // PreviewHostnameProbeInterval is how often a hostname is probed until it
-// answers, and PreviewHostnameAnswerLimit how long it is given. Vars so tests
-// can shorten them.
+// answers, PreviewHostnameAnswerLimit how long it is given, and
+// PreviewHostnameWaitLogStep how often a hostname still not answering is
+// logged meanwhile. Vars so tests can shorten them.
 var (
 	PreviewHostnameProbeInterval = 10 * time.Second
-	PreviewHostnameAnswerLimit   = 10 * time.Minute
+	PreviewHostnameAnswerLimit   = 25 * time.Minute
+	PreviewHostnameWaitLogStep   = 5 * time.Minute
 )
+
+// previewHostnameProbeErrorMax bounds a probe's error as logged.
+const previewHostnameProbeErrorMax = 200
 
 // previewHostnameProbeTimeout bounds one probe request.
 const previewHostnameProbeTimeout = 10 * time.Second
@@ -370,21 +377,46 @@ func (h *PreviewHostnames) reportHostname(ctx context.Context, previewID, hostna
 	}
 }
 
-// errHostnameNoAnswer is the error of a hostname that didn't answer in time.
-func errHostnameNoAnswer(hostname string) error {
-	return fmt.Errorf("https://%s did not answer within 10 minutes", hostname)
+// errHostnameNoAnswer is the error of a hostname that didn't answer in time,
+// last the error of its latest probe. It says 25 minutes whatever
+// PreviewHostnameAnswerLimit is, so shortened tests check the same text.
+func errHostnameNoAnswer(hostname string, last error) error {
+	return fmt.Errorf("https://%s did not answer within 25 minutes (last try: %s)", hostname, probeErrorText(last))
 }
 
-// waitAnswer probes https://<hostname> until it answers.
+// probeErrorText is a probe's error on one line, cut to at most
+// previewHostnameProbeErrorMax bytes. A probe's error names only the URL and
+// the failure (DNS, TLS, timeout).
+func probeErrorText(err error) string {
+	if err == nil {
+		return "no error"
+	}
+	text := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(err.Error())
+	if len(text) <= previewHostnameProbeErrorMax {
+		return text
+	}
+	cut := previewHostnameProbeErrorMax
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut]
+}
+
+// waitAnswer probes https://<hostname> until it answers, for at most
+// PreviewHostnameAnswerLimit, logging every PreviewHostnameWaitLogStep that
+// it isn't answering yet, with its latest probe's error.
 func (h *PreviewHostnames) waitAnswer(ctx context.Context, hostname string) error {
 	answers := h.Answers
 	if answers == nil {
 		answers = answersHTTPS
 	}
 	url := "https://" + hostname
-	deadline := time.Now().Add(PreviewHostnameAnswerLimit)
+	started := time.Now()
+	deadline := started.Add(PreviewHostnameAnswerLimit)
+	logged := 0
 	for {
-		if answers(ctx, url) == nil {
+		last := answers(ctx, url)
+		if last == nil {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -392,7 +424,13 @@ func (h *PreviewHostnames) waitAnswer(ctx context.Context, hostname string) erro
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return errHostnameNoAnswer(hostname)
+			return errHostnameNoAnswer(hostname, last)
+		}
+		if step := PreviewHostnameWaitLogStep; step > 0 {
+			if n := int(time.Since(started) / step); n > logged {
+				logged = n
+				h.logf("Preview hostnames: %s isn't answering yet after %d minutes (last try: %s); waiting up to 25 minutes\n", url, 5*n, probeErrorText(last))
+			}
 		}
 		wait := PreviewHostnameProbeInterval
 		if remaining < wait {
