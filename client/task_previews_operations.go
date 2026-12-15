@@ -255,6 +255,27 @@ func (r *RunnerClient) ReportPreviewCertificate(organizationID string, args task
 	return reply, nil
 }
 
+// ReportOrganizationPreviewCertificate sends deployment-server the DNS
+// validation record of the organization's preview certificate from an Ensure
+// preview certificate Job
+// (TaskPreviews.ReportOrganizationPreviewCertificateV1), which it writes. The
+// caller has validated args. Like ReportPreviewCertificate, the call runs over
+// its own connection whose deadline is timeout from now.
+func (r *RunnerClient) ReportOrganizationPreviewCertificate(organizationID string, args task_previews.ReportOrganizationPreviewCertificateArgsV1, timeout time.Duration) (task_previews.ReportOrganizationPreviewCertificateReplyV1, error) {
+	var reply task_previews.ReportOrganizationPreviewCertificateReplyV1
+	c, err := r.dialWithin(timeout)
+	if err != nil {
+		return reply, err
+	}
+	defer c.Close()
+	args.OrganizationID = r.GetComputedOrganizationID(organizationID)
+	args.Token = r.token
+	if err := c.Call("TaskPreviews.ReportOrganizationPreviewCertificateV1", args, &reply); err != nil {
+		return task_previews.ReportOrganizationPreviewCertificateReplyV1{}, err
+	}
+	return reply, nil
+}
+
 // ReportPreviewHostname sends deployment-server a preview's hostname and the
 // domain of the CloudFront distribution that serves it
 // (TaskPreviews.ReportPreviewHostnameV1). deployment-server writes the
