@@ -285,3 +285,80 @@ func TestCorepackHomeIsWritableInTheContainer(t *testing.T) {
 			"cleaned up with it", agentboxCorepackHomeRel, agentboxTmpDirRel)
 	}
 }
+
+// In subscription mode a token sent with the Job wins over the AWS secret,
+// which is then never read; a blank or missing one falls through to the secret.
+func TestSubscriptionAuth_TokenSentWithJob(t *testing.T) {
+	const sentToken = "sk-ant-oat01-sent-with-job"
+	const secretToken = "sk-ant-oat01-from-secrets-manager"
+	cases := []struct {
+		name       string
+		env        map[string]string
+		wantRead   bool
+		wantToken  string
+		wantAPIKey bool
+		wantLog    string
+	}{
+		{
+			name:      "sent with an API key next to it",
+			env:       map[string]string{"AGENT_TYPE": "claude-code", "ANTHROPIC_API_KEY": "sk-ant-api-xyz", "CLAUDE_CODE_OAUTH_TOKEN": sentToken},
+			wantToken: sentToken,
+			wantLog:   "sent with the job",
+		},
+		{
+			name:      "sent without an API key",
+			env:       map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": sentToken},
+			wantToken: sentToken,
+			wantLog:   "sent with the job",
+		},
+		{
+			name:      "blank",
+			env:       map[string]string{"AGENT_TYPE": "claude-code", "ANTHROPIC_API_KEY": "sk-ant-api-xyz", "CLAUDE_CODE_OAUTH_TOKEN": "  "},
+			wantRead:  true,
+			wantToken: secretToken,
+			wantLog:   "from Secrets Manager",
+		},
+		{
+			name:      "not sent",
+			env:       map[string]string{"AGENT_TYPE": "claude-code", "ANTHROPIC_API_KEY": "sk-ant-api-xyz"},
+			wantRead:  true,
+			wantToken: secretToken,
+			wantLog:   "from Secrets Manager",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := readClaudeOAuthToken
+			defer func() { readClaudeOAuthToken = orig }()
+			read := false
+			readClaudeOAuthToken = func(secretName string) (string, error) {
+				read = true
+				if secretName != claudeOAuthSecretName {
+					t.Errorf("read secret %q, want %q", secretName, claudeOAuthSecretName)
+				}
+				return secretToken, nil
+			}
+			var logs strings.Builder
+			maybeApplyClaudeSubscriptionAuth(tc.env, llm_provider_enums.AnthropicSubscription, "org", &logs)
+
+			if read != tc.wantRead {
+				t.Errorf("secret read = %v, want %v", read, tc.wantRead)
+			}
+			if got := tc.env["CLAUDE_CODE_OAUTH_TOKEN"]; got != tc.wantToken {
+				t.Errorf("CLAUDE_CODE_OAUTH_TOKEN = %q, want %q", got, tc.wantToken)
+			}
+			if _, ok := tc.env["ANTHROPIC_API_KEY"]; ok {
+				t.Error("ANTHROPIC_API_KEY still set next to the OAuth token")
+			}
+			log := logs.String()
+			if !strings.Contains(log, tc.wantLog) {
+				t.Errorf("log %q does not contain %q", log, tc.wantLog)
+			}
+			for _, tok := range []string{sentToken, secretToken, "sk-ant-oat"} {
+				if strings.Contains(log, tok) {
+					t.Errorf("log contains a token: %q", log)
+				}
+			}
+		})
+	}
+}
