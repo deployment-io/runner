@@ -1316,11 +1316,14 @@ func setPreviewTargetGroupDeregistrationDelay(elbClient previewTargetGroupAPI, t
 
 // previewServiceDeploymentConfiguration is a backend preview's rollout: the old
 // task is stopped (and drained from its load balancer) before the new one starts,
-// never beside it. A redeploy is then never answered by the previous revision:
-// its health URL fails until the new task serves, and keeps failing when the new
-// task can't start — the deploy returns without waiting (skipServiceStableWait),
-// and QA and the agent read readiness from that URL. A preview's brief downtime
-// doesn't matter.
+// never beside it. The old task keeps answering until ECS deregisters it from
+// the load balancer and its drain ends, so a redeploy returns only once the
+// previous version's task has stopped (waitForPreviousPreviewTasks: it is
+// STOPPING or later), not before: from then on its health URL fails
+// until the new task serves, and keeps failing when the new task can't start —
+// the deploy doesn't wait for the new task (skipServiceStableWait), and QA and
+// the agent read readiness from that URL. A preview's brief downtime doesn't
+// matter.
 func previewServiceDeploymentConfiguration() *ecsTypes.DeploymentConfiguration {
 	return &ecsTypes.DeploymentConfiguration{
 		MinimumHealthyPercent: aws.Int32(0),
@@ -1339,7 +1342,11 @@ type ecsServiceDeployOptions struct {
 	previewStack bool
 	// skipServiceStableWait returns once the service is created or updated,
 	// without waiting for it to settle. A Task's backend preview sets it: its
-	// readiness is checked by verify_preview_reachable on its health URL.
+	// readiness is checked by verify_preview_reachable on its health URL. With
+	// previewStack, a redeploy still returns only once the previous version's
+	// task has stopped (waitForPreviousPreviewTasks: it is STOPPING or later,
+	// out of the load balancer), not before, so that URL is never answered by
+	// the previous version.
 	skipServiceStableWait bool
 	// registerDnsName registers the service's Service Connect alias as a DNS
 	// name in its namespace (private_service_dns.go). Only DeployAwsPrivateService
@@ -1485,6 +1492,110 @@ func ecsDeploymentDone(ctx context.Context, client ecsServiceAPI, describeServic
 	err = fmt.Errorf("ECS deployment %s was rolled back", deploymentID)
 	io.WriteString(logsWriter, err.Error()+"\n")
 	return false, err
+}
+
+// The wait for a backend preview's previous version to stop polls every
+// interval for at most limit of wall-clock time, DescribeTasks calls included.
+// Swapped by tests.
+var (
+	previousPreviewTasksPollInterval = 5 * time.Second
+	previousPreviewTasksWaitLimit    = 5 * time.Minute
+	previousPreviewTasksSleep        = time.Sleep
+	previousPreviewTasksNow          = time.Now
+)
+
+var errPreviousPreviewTasksTimeout = errors.New("the previous version of the backend preview was still running after 5 minutes")
+
+// runningServiceTasks lists the ARNs of the tasks of ecsServiceName whose
+// desired status is RUNNING.
+func runningServiceTasks(client ecsServiceAPI, ecsClusterArn, ecsServiceName string) ([]string, error) {
+	var taskArns []string
+	input := &ecs.ListTasksInput{
+		Cluster:       aws.String(ecsClusterArn),
+		ServiceName:   aws.String(ecsServiceName),
+		DesiredStatus: ecsTypes.DesiredStatusRunning,
+	}
+	for {
+		output, err := client.ListTasks(context.TODO(), input)
+		if err != nil {
+			return nil, err
+		}
+		taskArns = append(taskArns, output.TaskArns...)
+		if aws.ToString(output.NextToken) == "" {
+			return taskArns, nil
+		}
+		input.NextToken = output.NextToken
+	}
+}
+
+// waitForPreviousPreviewTasks waits until each of taskArns, the tasks a backend
+// preview's service ran before its redeploy, is STOPPING, DEPROVISIONING or
+// STOPPED, or is gone: ECS moves a task there only once it has deregistered it
+// from the load balancer and its drain has ended. Until then the previous
+// version keeps answering the health URL (also while its RunningCount is
+// already 0), so returning earlier would let QA and the agent read "ready" from
+// it. It doesn't wait for the new task: its readiness stays the health URL's
+// job. A DescribeTasks error or the limit ends it with an error.
+func waitForPreviousPreviewTasks(client ecsServiceAPI, ecsClusterArn string, taskArns []string,
+	ecsServiceArn string, logsWriter io.Writer) error {
+	deadline := previousPreviewTasksNow().Add(previousPreviewTasksWaitLimit)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	waiting := false
+	for {
+		serving, err := previousPreviewTasksServing(ctx, client, ecsClusterArn, taskArns)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return errPreviousPreviewTasksTimeout
+			}
+			return err
+		}
+		if !serving {
+			if waiting {
+				io.WriteString(logsWriter, "The previous version of the backend preview stopped\n")
+			}
+			return nil
+		}
+		if !waiting {
+			io.WriteString(logsWriter, fmt.Sprintf("Waiting for the previous version of the backend preview to stop: %s\n", ecsServiceArn))
+			waiting = true
+		}
+		if previousPreviewTasksNow().Add(previousPreviewTasksPollInterval).After(deadline) {
+			return errPreviousPreviewTasksTimeout
+		}
+		previousPreviewTasksSleep(previousPreviewTasksPollInterval)
+	}
+}
+
+// previousPreviewTasksServing reads once whether one of taskArns may still be
+// behind the load balancer: it isn't yet STOPPING, DEPROVISIONING or STOPPED,
+// and ECS doesn't report it MISSING.
+func previousPreviewTasksServing(ctx context.Context, client ecsServiceAPI, ecsClusterArn string, taskArns []string) (bool, error) {
+	for start := 0; start < len(taskArns); start += 100 {
+		batch := taskArns[start:min(start+100, len(taskArns))]
+		output, err := client.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(ecsClusterArn), Tasks: batch})
+		if err != nil {
+			return false, err
+		}
+		done := map[string]bool{}
+		for _, task := range output.Tasks {
+			switch aws.ToString(task.LastStatus) {
+			case "STOPPING", "DEPROVISIONING", "STOPPED":
+				done[aws.ToString(task.TaskArn)] = true
+			}
+		}
+		for _, failure := range output.Failures {
+			if aws.ToString(failure.Reason) == "MISSING" {
+				done[aws.ToString(failure.Arn)] = true
+			}
+		}
+		for _, taskArn := range batch {
+			if !done[taskArn] {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func createEcsServiceIfNeeded(parameters map[string]interface{}, ecsClient *ecs.Client,
@@ -1707,6 +1818,15 @@ func updateEcsService(parameters map[string]interface{}, ecsClient *ecs.Client, 
 			return err
 		}
 	}
+	// A backend preview's redeploy waits for the tasks running before it to
+	// stop (waitForPreviousPreviewTasks).
+	var previousTaskArns []string
+	if opts.previewStack && opts.skipServiceStableWait {
+		previousTaskArns, err = runningServiceTasks(ecsServiceAPIClient, ecsClusterArn, ecsServiceName)
+		if err != nil {
+			return err
+		}
+	}
 	updateServiceOutput, err := ecsServiceAPIClient.UpdateService(context.TODO(), updateServiceInput)
 	if err != nil {
 		return err
@@ -1721,6 +1841,9 @@ func updateEcsService(parameters map[string]interface{}, ecsClient *ecs.Client, 
 
 	if opts.skipServiceStableWait {
 		io.WriteString(logsWriter, fmt.Sprintf("Updated ECS service: %s\n", ecsServiceArn))
+		if len(previousTaskArns) > 0 {
+			return waitForPreviousPreviewTasks(ecsServiceAPIClient, ecsClusterArn, previousTaskArns, ecsServiceArn, logsWriter)
+		}
 		return nil
 	}
 
