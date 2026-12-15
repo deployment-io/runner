@@ -273,13 +273,17 @@ func qaFirstErrorLine(err error, max int) string {
 
 // roundWebPreviewDeps is a round's backend deploy deps: the tool's, around the
 // round's preview record, with its merge results and the stage's distributions
-// and test users, saving those test users for the Job.
+// and test users, saving those test users for the Job, deploying with the
+// stage's memo of its backend deploys (nil outside a QA stage).
 func (s *stackDeployer) roundWebPreviewDeps(previewDeps *agenttools.DeployStaticSitePreviewDeps) *agenttools.DeployWebServicePreviewDeps {
 	var deps *agenttools.DeployWebServicePreviewDeps
 	if s.webPreviewDeps != nil {
-		deps = s.webPreviewDeps(previewDeps.Record)
+		deps = s.webPreviewDeps(previewDeps.Record, s.webDeploys)
 	} else {
 		deps = buildWebServicePreviewDeps(s.ctx, s.parameters, s.workDirHost, s.logsWriter, previewDeps.Record)
+		deployer := newWebPreviewDeployer(s.ctx, s.parameters)
+		deployer.deploys = s.webDeploys
+		deps.Deploy = deployer.deploy
 	}
 	deps.MergeResult = previewDeps.MergeResult
 	deps.Hostnames = previewDeps.Hostnames

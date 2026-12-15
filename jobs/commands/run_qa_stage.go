@@ -145,6 +145,7 @@ func (rq *RunQAStage) Run(parameters map[string]interface{}, logsWriter io.Write
 			webDistributions:    agenttools.NewWebPreviewDistributions(),
 			staticDistributions: agenttools.NewWebPreviewDistributions(),
 			testUsers:           agenttools.NewPreviewTestUsers(),
+			webDeploys:          newWebPreviewDeploys(),
 			stopSignal:          rq.stopSignal,
 		},
 		qaParams:     qaParams,

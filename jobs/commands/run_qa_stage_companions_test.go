@@ -119,7 +119,7 @@ func companionStage(t *testing.T, names, sites, backends []string, f *fakeStackO
 	stage, logs, specs := stackStage(t, names, sites, backends, f)
 	stage.fixTreesTmpRoot = t.TempDir()
 	t.Cleanup(stage.removeCompanionSources)
-	stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+	stage.webPreviewDeps = func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 		return &agenttools.DeployWebServicePreviewDeps{Region: "eu-west-1", Record: record, LogsWriter: logs}
 	}
 	var mu sync.Mutex

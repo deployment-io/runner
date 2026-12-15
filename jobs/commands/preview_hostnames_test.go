@@ -410,7 +410,7 @@ func TestQABackendsWaitForTheirHostnamesTogether(t *testing.T) {
 			logsWriter: io.Discard,
 			backends:   []string{"0-acme/api", "1-acme/auth"},
 			eventRound: 1,
-			webPreviewDeps: func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+			webPreviewDeps: func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 				return &agenttools.DeployWebServicePreviewDeps{LogsWriter: io.Discard, Record: record}
 			},
 		},

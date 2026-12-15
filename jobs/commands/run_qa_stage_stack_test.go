@@ -263,7 +263,7 @@ func stackStage(t *testing.T, names, sites, backends []string, f *fakeStackOps) 
 	stage.repositories, stage.backends = sites, backends
 	stage.webDistributions = agenttools.NewWebPreviewDistributions()
 	stage.staticDistributions = agenttools.NewWebPreviewDistributions()
-	stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+	stage.webPreviewDeps = func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 		return &agenttools.DeployWebServicePreviewDeps{Record: record, LogsWriter: logs}
 	}
 	stage.stackOps = f.ops()
@@ -318,7 +318,7 @@ func TestQAStackPathOnlyFrom1937(t *testing.T) {
 			f := &fakeStackOps{sites: map[string]string{"0-web": "web"}, backends: map[string]string{"1-api": "api"},
 				links: []task_previews.StackLinkV1{webLink(urlVar("VITE_API_URL", ""), nil)}}
 			stage.stackOps = f.ops()
-			stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+			stage.webPreviewDeps = func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 				return &agenttools.DeployWebServicePreviewDeps{Record: record, LogsWriter: io.Discard}
 			}
 			stage.deployBackend = func(context.Context, agenttools.DeployWebServicePreviewDeps, string) (agenttools.WebServicePreviewDeployed, error) {
@@ -902,7 +902,7 @@ func TestQAStackRoundSavesEachBackendsTestUsers(t *testing.T) {
 	stage, logs, specs := stackStage(t, nil, []string{"0-web"}, []string{"1-api", "2-billing", "3-orders", "4-users"}, f)
 	deps, entries := b.deps(t, stage.workDirHost, []string{"web", "api", "billing", "orders", "users"}, logs)
 	stage.ctx.Entries = entries
-	stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+	stage.webPreviewDeps = func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 		d := *deps
 		d.Record = record
 		return &d

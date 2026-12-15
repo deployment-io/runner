@@ -190,7 +190,7 @@ func backendRoundStage(t *testing.T, static, backends []string) (*qaStage, *stri
 	stage := qaTestStage(t, t.TempDir(), nil, logs)
 	stage.repositories, stage.backends = static, backends
 	stage.webDistributions = agenttools.NewWebPreviewDistributions()
-	stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+	stage.webPreviewDeps = func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 		return &agenttools.DeployWebServicePreviewDeps{Record: record, LogsWriter: logs}
 	}
 	return stage, logs
@@ -363,7 +363,7 @@ func TestQARoundsDeployBackendsThroughTheToolsPathAndKeepTheirURL(t *testing.T) 
 	store := &fakeQAWebStore{}
 	cf := &fakeQACloudFront{}
 	var deploys int
-	stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+	stage.webPreviewDeps = func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 		return &agenttools.DeployWebServicePreviewDeps{
 			Region:       "us-east-1",
 			WorkDirHost:  f.workDir,

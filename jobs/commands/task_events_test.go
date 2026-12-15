@@ -620,7 +620,7 @@ func backendTestStage(t *testing.T, logs io.Writer, f fakeBackendDeploy) *qaStag
 			backends:     []string{"0-acme/api"},
 			repositories: []string{"0-acme/web"},
 			eventRound:   1,
-			webPreviewDeps: func(*agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+			webPreviewDeps: func(*agenttools.PreviewRecord, *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 				return &agenttools.DeployWebServicePreviewDeps{LogsWriter: logs, Deploy: f.deploy}
 			},
 		},
@@ -1155,7 +1155,7 @@ func TestQAStackRoundSendsAnEventPerPreview(t *testing.T) {
 	stage, _, _ := stackStage(t, []string{"acme/web", "acme/api", "acme/docs"}, []string{"0-web", "2-docs"}, []string{"1-api"}, f)
 	stage.ctx.Entries = []tasks.RepositoryEntry{{Name: "web"}, {Name: "api"}, {Name: "docs"}}
 	// The backend's deploy fails after its record returned its id.
-	stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+	stage.webPreviewDeps = func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 		return &agenttools.DeployWebServicePreviewDeps{Record: record, LogsWriter: io.Discard, Store: fakeEnsuredStore("api-preview")}
 	}
 	deployBackend := stage.stackOps.deployBackend
