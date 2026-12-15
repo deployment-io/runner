@@ -80,7 +80,11 @@ type taskDefContainer struct {
 // region); the cluster ARN carries account+region, so records stay unambiguous across runners.
 func (s *source) Build(ctx context.Context, parameters map[string]interface{}, logsWriter io.Writer) ([]context_sources.Result, error) {
 	runnerData := utils.RunnerData.Get()
-	if err := ensurePolicy(ctx, parameters, runnerData); err != nil {
+	organizationID, err := jobs.GetParameterValue[string](parameters, parameters_enums.OrganizationIDNamespace)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensurePolicy(ctx, organizationID, runnerData); err != nil {
 		return nil, err
 	}
 
@@ -109,8 +113,21 @@ func (s *source) Build(ctx context.Context, parameters map[string]interface{}, l
 		return nil, nil
 	}
 
-	builtTs := time.Now().Unix()
+	return observeClusters(ctx, ecsClient, clusterArns, ownClusterName(organizationID), time.Now().Unix(), logsWriter), nil
+}
+
+// ecsAPI is the part of *ecs.Client the cluster scan calls, so tests can stand in for ECS.
+type ecsAPI interface {
+	ListServices(ctx context.Context, params *ecs.ListServicesInput, optFns ...func(*ecs.Options)) (*ecs.ListServicesOutput, error)
+	DescribeServices(ctx context.Context, params *ecs.DescribeServicesInput, optFns ...func(*ecs.Options)) (*ecs.DescribeServicesOutput, error)
+	DescribeTaskDefinition(ctx context.Context, params *ecs.DescribeTaskDefinitionInput, optFns ...func(*ecs.Options)) (*ecs.DescribeTaskDefinitionOutput, error)
+}
+
+// observeClusters emits one Cluster-scoped Result per scanned cluster. ownCluster is this job's
+// organization's own cluster name (see ownClusterName).
+func observeClusters(ctx context.Context, c ecsAPI, clusterArns []string, ownCluster string, builtTs int64, logsWriter io.Writer) []context_sources.Result {
 	var results []context_sources.Result
+	otherOrgClusters := 0
 	for _, clusterArn := range clusterArns {
 		// Skip deployment.io's OWN runner infrastructure. The runner and its AWS controller run in a
 		// "dr-*" cluster (our deployment-runner naming convention — cf. dr-task-role / dr-policy in
@@ -122,7 +139,14 @@ func (s *source) Build(ctx context.Context, parameters map[string]interface{}, l
 			io.WriteString(logsWriter, fmt.Sprintf("aws-ecs: skipping deployment.io runner cluster %s\n", nameFromArn(clusterArn)))
 			continue
 		}
-		observed, err := observeCluster(ctx, ecsClient, clusterArn, logsWriter)
+		// Skip another deployment.io organization's cluster: several organizations can run runners in
+		// one AWS account and region. Decided from the name alone, before any call for the cluster,
+		// and with no result — even an empty one would write a record named after that cluster.
+		if isOtherOrgCluster(nameFromArn(clusterArn), ownCluster) {
+			otherOrgClusters++
+			continue
+		}
+		observed, err := observeCluster(ctx, c, clusterArn, logsWriter)
 		if err != nil {
 			// One cluster failing shouldn't sink the others — log + skip. The scope's last-good
 			// record stands (per BuildInfraContext's failure posture: error != gap, no degraded write).
@@ -141,18 +165,45 @@ func (s *source) Build(ctx context.Context, parameters map[string]interface{}, l
 		}
 		results = append(results, scopedResult(clusterArn, observed, builtTs))
 	}
+	if otherOrgClusters > 0 {
+		io.WriteString(logsWriter, fmt.Sprintf("aws-ecs: skipped %d other deployment.io organization cluster(s)\n", otherOrgClusters))
+	}
 	io.WriteString(logsWriter, fmt.Sprintf("aws-ecs: recorded %d cluster(s) (empty ones write an empty layer to clear stale data)\n", len(results)))
-	return results, nil
+	return results
+}
+
+// orgClusterPrefix is the prefix of the cluster deployment.io creates for an organization:
+// "ecs-<organization ID>" (see getDefaultEcsClusterName in the commands package, which imports this
+// one and so can't be called from here).
+const orgClusterPrefix = "ecs-"
+
+// ownClusterName is the name of this job's organization's own cluster.
+func ownClusterName(organizationID string) string {
+	return orgClusterPrefix + organizationID
+}
+
+// isOtherOrgCluster reports whether name is a deployment.io organization cluster — "ecs-" followed
+// by exactly 24 lower-case hex characters (an organization ID) — other than ownCluster.
+func isOtherOrgCluster(name, ownCluster string) bool {
+	if name == ownCluster || !strings.HasPrefix(name, orgClusterPrefix) {
+		return false
+	}
+	id := strings.TrimPrefix(name, orgClusterPrefix)
+	if len(id) != 24 {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // ensurePolicy self-grants the infra-context read bundle (ecs:*) on the runner's own task role,
 // mirroring every other command's policy self-grant. Idempotent; a no-op on a runner that already
 // has ecs:* from a prior deployment. Bounded by ctx, so an inline refresh's deadline covers it.
-func ensurePolicy(ctx context.Context, parameters map[string]interface{}, runnerData utils.RunnerDataType) error {
-	organizationID, err := jobs.GetParameterValue[string](parameters, parameters_enums.OrganizationIDNamespace)
-	if err != nil {
-		return err
-	}
+func ensurePolicy(ctx context.Context, organizationID string, runnerData utils.RunnerDataType) error {
 	return iam_policies.AddAwsPolicyForDeploymentRunnerWithContext(ctx, iam_policy_enums.AwsInfraContext, runnerData.OsType.String(),
 		runnerData.CpuArchEnum.String(), organizationID, runnerData.RunnerRegion, runnerData.Mode, runnerData.TargetCloud)
 }
@@ -177,7 +228,7 @@ func listClusters(ctx context.Context, c *ecs.Client) ([]string, error) {
 // observeCluster walks one cluster's services → task definitions → container images. A failure to
 // list the cluster's services is returned (caller skips the cluster); a single task definition that
 // can't be read is logged and skipped so one bad service doesn't blank the whole cluster.
-func observeCluster(ctx context.Context, c *ecs.Client, clusterArn string, logsWriter io.Writer) ([]observedService, error) {
+func observeCluster(ctx context.Context, c ecsAPI, clusterArn string, logsWriter io.Writer) ([]observedService, error) {
 	serviceArns, err := listServices(ctx, c, clusterArn)
 	if err != nil {
 		return nil, err
@@ -234,7 +285,7 @@ func observeCluster(ctx context.Context, c *ecs.Client, clusterArn string, logsW
 
 // listServices returns every service ARN in a cluster, following pagination. MaxResults is set to
 // the max (100); ECS's ListServices default is only 10, which would 10x the page (call) count.
-func listServices(ctx context.Context, c *ecs.Client, clusterArn string) ([]string, error) {
+func listServices(ctx context.Context, c ecsAPI, clusterArn string) ([]string, error) {
 	var arns []string
 	var next *string
 	for {
@@ -272,7 +323,7 @@ func observedForService(clusterName, serviceName, serviceArn string, containers 
 }
 
 // containersForTaskDef reads a task definition's containers (image, variable names, ports).
-func containersForTaskDef(ctx context.Context, c *ecs.Client, taskDefArn string) ([]taskDefContainer, error) {
+func containersForTaskDef(ctx context.Context, c ecsAPI, taskDefArn string) ([]taskDefContainer, error) {
 	out, err := c.DescribeTaskDefinition(ctx, &ecs.DescribeTaskDefinitionInput{TaskDefinition: aws.String(taskDefArn)})
 	if err != nil {
 		return nil, err

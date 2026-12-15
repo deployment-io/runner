@@ -371,8 +371,8 @@ func buildSessionSpawnEnvVars(parameters map[string]interface{}, logsWriter io.W
 		env["ADDITIONAL_ALLOWED_HOSTS"] = allowed
 	}
 	// Same opt-in subscription-auth swap the Tasks path gets: prefer a Claude
-	// Code subscription OAuth token from this runner's own Secrets Manager over
-	// the injected API key. Sessions hold the seat across many turns, so the
+	// Code subscription OAuth token (sent with the Job, else from this runner's
+	// own Secrets Manager) over the injected API key. Sessions hold the seat across many turns, so the
 	// subscription's rate-limit window is shared more heavily than by a Task —
 	// see plans/PLAN_tasks_subscription_auth.md.
 	organizationID, _ := jobs.GetParameterValue[string](parameters, parameters_enums.OrganizationIDNamespace)

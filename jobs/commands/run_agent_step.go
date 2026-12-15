@@ -625,7 +625,8 @@ func buildAgentSpawnEnvVars(parameters map[string]interface{}, logsWriter io.Wri
 		return nil, err
 	}
 	// Optionally swap the injected ANTHROPIC_API_KEY for a Claude Code
-	// subscription OAuth token read from this runner's own AWS Secrets Manager.
+	// subscription OAuth token: the one sent with the Job, else the one read
+	// from this runner's own AWS Secrets Manager.
 	// OrganizationIDNamespace is best-effort here: it only enables the
 	// self-grant retry below, and an unreadable secret still degrades to the
 	// API key without it.
@@ -653,9 +654,15 @@ const (
 
 // maybeApplyClaudeSubscriptionAuth swaps the injected ANTHROPIC_API_KEY for a
 // Claude Code subscription OAuth token when the org is in subscription mode.
-// The token is read from the customer's own AWS Secrets Manager on this runner
-// and never transits the control plane (unlike the API key, which
-// deployment-server injects at Job pickup).
+// The token comes from one of two places, in this order:
+//   - Sent with the Job: deployment-server puts a person's own Claude
+//     subscription token in the agent env as CLAUDE_CODE_OAUTH_TOKEN. It is
+//     used as is (deployment-server checks its prefix when it is saved), and
+//     Secrets Manager is neither read nor self-granted.
+//   - Otherwise, read from the customer's own AWS Secrets Manager on this
+//     runner. That token never transits the control plane (unlike the API
+//     key and a token sent with the Job, which deployment-server injects at
+//     Job pickup).
 //
 // Guardrails (see plans/PLAN_tasks_subscription_auth.md):
 //   - Off unless deployment-server marked the org subscription-mode. The
@@ -677,6 +684,15 @@ func maybeApplyClaudeSubscriptionAuth(env map[string]string, provider llm_provid
 	// AGENT_TYPE unset defaults to claude-code in agentbox, so "" is allowed.
 	if at := env["AGENT_TYPE"]; at != "" && at != "claude-code" {
 		return // genuine Claude Code only
+	}
+	if sent, ok := env["CLAUDE_CODE_OAUTH_TOKEN"]; ok {
+		if strings.TrimSpace(sent) != "" {
+			delete(env, "ANTHROPIC_API_KEY")
+			io.WriteString(logsWriter, "Subscription auth: using the Claude Code subscription OAuth token sent with the job.\n")
+			return
+		}
+		// A blank token counts as not sent.
+		delete(env, "CLAUDE_CODE_OAUTH_TOKEN")
 	}
 	token, err := readClaudeOAuthToken(claudeOAuthSecretName)
 	if err != nil && isAccessDenied(err) && organizationID != "" {
@@ -704,9 +720,14 @@ func maybeApplyClaudeSubscriptionAuth(env map[string]string, provider llm_provid
 	io.WriteString(logsWriter, "Subscription auth: using Claude Code subscription OAuth token from Secrets Manager.\n")
 }
 
-// readClaudeOAuthToken fetches the OAuth token string from this runner's AWS
-// Secrets Manager (runner's own region / instance-role credentials).
-func readClaudeOAuthToken(secretName string) (string, error) {
+// readClaudeOAuthToken is the Secrets Manager read, a variable so tests can
+// replace it.
+var readClaudeOAuthToken = readClaudeOAuthTokenFromSecretsManager
+
+// readClaudeOAuthTokenFromSecretsManager fetches the OAuth token string from
+// this runner's AWS Secrets Manager (runner's own region / instance-role
+// credentials).
+func readClaudeOAuthTokenFromSecretsManager(secretName string) (string, error) {
 	runnerData := utils.RunnerData.Get()
 	client, err := cloud_api_clients.GetSecretsManagerClientFromRegion(runnerData.RunnerRegion)
 	if err != nil {
