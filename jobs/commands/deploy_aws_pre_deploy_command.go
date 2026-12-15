@@ -90,14 +90,9 @@ type preDeployLogsAPI interface {
 // registerTaskDefinition.
 func deployEcsServiceAfterPreDeploy(parameters map[string]interface{}, ecsClient *ecs.Client, logsClient preDeployLogsAPI,
 	ecsClusterArn, targetGroupArn, taskDefinitionArn string, logsWriter io.Writer, opts ecsServiceDeployOptions) error {
-	err := runPreDeployCommand(parameters, preDeployEcsClient(ecsClient), logsClient, ecsClusterArn, taskDefinitionArn, logsWriter,
-		opts.previewStack)
+	err := runPreDeployCommands(parameters, preDeployEcsClient(ecsClient), logsClient, ecsClusterArn, taskDefinitionArn, logsWriter, opts)
 	if err != nil {
 		return err
-	}
-	if opts.previewStack {
-		runPreviewSeedCommand(parameters, preDeployEcsClient(ecsClient), logsClient, ecsClusterArn, taskDefinitionArn, logsWriter,
-			opts.previewSeed)
 	}
 	_, shouldUpdateService, err := createEcsServiceStep(parameters, ecsClient, ecsClusterArn, targetGroupArn, taskDefinitionArn, logsWriter, opts)
 	if err != nil {
@@ -105,6 +100,23 @@ func deployEcsServiceAfterPreDeploy(parameters map[string]interface{}, ecsClient
 	}
 	if shouldUpdateService {
 		return updateEcsServiceStep(parameters, ecsClient, ecsClusterArn, taskDefinitionArn, logsWriter, opts)
+	}
+	return nil
+}
+
+// runPreDeployCommands runs the pre-deploy command from taskDefinitionArn and,
+// for a backend preview (opts.previewStack), then its preview seed command,
+// whose outcome is recorded on opts.previewSeed. Only the pre-deploy command's
+// failure is returned. A backend preview whose deploy is skipped runs them
+// from the task definition the service already runs (runKeptWebPreviewCommands).
+func runPreDeployCommands(parameters map[string]interface{}, ecsClient preDeployEcsAPI, logsClient preDeployLogsAPI,
+	ecsClusterArn, taskDefinitionArn string, logsWriter io.Writer, opts ecsServiceDeployOptions) error {
+	err := runPreDeployCommand(parameters, ecsClient, logsClient, ecsClusterArn, taskDefinitionArn, logsWriter, opts.previewStack)
+	if err != nil {
+		return err
+	}
+	if opts.previewStack {
+		runPreviewSeedCommand(parameters, ecsClient, logsClient, ecsClusterArn, taskDefinitionArn, logsWriter, opts.previewSeed)
 	}
 	return nil
 }

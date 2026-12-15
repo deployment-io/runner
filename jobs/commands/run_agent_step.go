@@ -2454,17 +2454,7 @@ func implementSpawnSpec(imageRef, workDirHost, cacheVolume string, env []string,
 // preview record, shared with the static tool and the verify tools.
 func buildWebServicePreviewDeps(ctx commandUtils.TaskJobContext, parameters map[string]interface{}, workDirHost string, logsWriter io.Writer, record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
 	runnerRegion := utils.RunnerData.Get().RunnerRegion
-	orgNamespace, _ := jobs.GetParameterValue[string](parameters, parameters_enums.OrganizationIDNamespace)
-	orgFromJob, _ := jobs.GetParameterValue[string](parameters, parameters_enums.OrganizationIdFromJob)
-	deployer := webPreviewDeployer{
-		organizationIDNamespace: orgNamespace,
-		organizationIdFromJob:   orgFromJob,
-		taskID:                  ctx.TaskID,
-		steps:                   productionWebPreviewSteps(),
-	}
-	if rt, err := region_enums.GetType(runnerRegion); err == nil {
-		deployer.region = int64(rt)
-	}
+	deployer := newWebPreviewDeployer(ctx, parameters)
 	orgID := ctx.OrganizationID
 	taskID := ctx.TaskID
 	return &agenttools.DeployWebServicePreviewDeps{
@@ -2495,6 +2485,23 @@ func buildWebServicePreviewDeps(ctx commandUtils.TaskJobContext, parameters map[
 			return cloud_api_clients.GetCloudfrontClient(parameters, cloudfrontRegion)
 		},
 	}
+}
+
+// newWebPreviewDeployer is the Job's backend preview deployer, with production's
+// steps, in the runner's region, remembering no earlier deploys.
+func newWebPreviewDeployer(ctx commandUtils.TaskJobContext, parameters map[string]interface{}) webPreviewDeployer {
+	orgNamespace, _ := jobs.GetParameterValue[string](parameters, parameters_enums.OrganizationIDNamespace)
+	orgFromJob, _ := jobs.GetParameterValue[string](parameters, parameters_enums.OrganizationIdFromJob)
+	deployer := webPreviewDeployer{
+		organizationIDNamespace: orgNamespace,
+		organizationIdFromJob:   orgFromJob,
+		taskID:                  ctx.TaskID,
+		steps:                   productionWebPreviewSteps(),
+	}
+	if rt, err := region_enums.GetType(utils.RunnerData.Get().RunnerRegion); err == nil {
+		deployer.region = int64(rt)
+	}
+	return deployer
 }
 
 // verifyBrowserForJob stamps the Job's VerifyBrowserImage (absent on Jobs

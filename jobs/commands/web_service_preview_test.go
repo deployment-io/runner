@@ -19,6 +19,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	ecsTypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
 	elbTypes "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2/types"
 	"github.com/deployment-io/deployment-runner-kit/enums/parameters_enums"
@@ -327,6 +328,21 @@ type fakeWebPreviewSteps struct {
 	// it records.
 	seeds       []*previewSeedRun
 	seedOutcome agenttools.PreviewSeedOutcome
+	// deploys counts the deploy step's runs; each registers the task definition
+	// arn:td:<its run>.
+	deploys int
+	// liveService is what the service step reads (nil: the preview's service,
+	// ACTIVE, on the last deploy's task definition in the stack group);
+	// liveServiceErr fails it.
+	liveService    *ecsTypes.Service
+	liveServiceErr error
+	// keepEcs and keepLogs run the keep step's commands; keptBuildIDs are the
+	// BuildIDs it was given.
+	keepEcs      *fakePreDeployEcs
+	keepLogs     *fakePreDeployLogs
+	keptBuildIDs []string
+	// databaseKept is what the database step reports.
+	databaseKept bool
 }
 
 func (f *fakeWebPreviewSteps) step(name string) webPreviewStep {
@@ -338,6 +354,12 @@ func (f *fakeWebPreviewSteps) step(name string) webPreviewStep {
 		f.seen = append(f.seen, p)
 		if name == "upload" {
 			jobs.SetParameterValue(p, parameters_enums.EcrRepositoryUri, "1.dkr.ecr/r")
+			tag, _ := jobs.GetParameterValue[string](p, parameters_enums.CommitHash)
+			jobs.SetParameterValue(p, parameters_enums.DockerRepositoryUriWithTag, "1.dkr.ecr/r:"+tag)
+		}
+		if name == "deploy" {
+			f.deploys++
+			jobs.SetParameterValue(p, parameters_enums.TaskDefinitionArn, fmt.Sprintf("arn:td:%d", f.deploys))
 		}
 		if f.fail == name {
 			return p, errors.New(name + " broke")
@@ -387,6 +409,28 @@ func (f *fakeWebPreviewSteps) steps() webPreviewSteps {
 				return "", errors.New("the map the steps wrote into didn't reach the lookup")
 			}
 			return "alb-x.elb.amazonaws.com", nil
+		},
+		service: func(map[string]interface{}) (*ecsTypes.Service, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.calls = append(f.calls, "service")
+			if f.liveService != nil || f.liveServiceErr != nil {
+				return f.liveService, f.liveServiceErr
+			}
+			return &ecsTypes.Service{Status: aws.String("ACTIVE"), TaskDefinition: aws.String(fmt.Sprintf("arn:td:%d", f.deploys)),
+				NetworkConfiguration: &ecsTypes.NetworkConfiguration{AwsvpcConfiguration: &ecsTypes.AwsVpcConfiguration{SecurityGroups: []string{"sg-pvsg"}}}}, nil
+		},
+		keep: func(p map[string]interface{}, taskDefinitionArn string, logs io.Writer, seed *previewSeedRun) error {
+			f.mu.Lock()
+			f.calls = append(f.calls, "keep "+taskDefinitionArn)
+			buildID, _ := jobs.GetParameterValue[string](p, parameters_enums.BuildID)
+			f.keptBuildIDs = append(f.keptBuildIDs, buildID)
+			f.mu.Unlock()
+			if f.keepLogs == nil {
+				f.keepLogs = &fakePreDeployLogs{}
+			}
+			return runPreDeployCommands(p, f.keepEcs, f.keepLogs, testClusterArn, taskDefinitionArn, logs,
+				ecsServiceDeployOptions{previewStack: true, previewSeed: seed})
 		},
 	}
 }

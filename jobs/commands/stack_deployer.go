@@ -47,6 +47,11 @@ type stackDeployer struct {
 	// CloudFront distributions, shared by every deploy so a re-deploy keeps its
 	// URL (see agenttools.WebPreviewDistributions).
 	webDistributions *agenttools.WebPreviewDistributions
+	// webDeploys is a QA stage's memo of its backend preview deploys, so a
+	// round's deploy from unchanged inputs keeps the running one
+	// (webPreviewDeploys); handed to the deployer only by roundWebPreviewDeps.
+	// Nil outside a QA stage: every deploy is a full one.
+	webDeploys *webPreviewDeploys
 	// testUsers are the backend previews' test users, shared by every deploy as
 	// webDistributions is, so a re-seed sets the same passwords.
 	testUsers *agenttools.PreviewTestUsers
@@ -81,12 +86,13 @@ type stackDeployer struct {
 	// Test seams; nil means the real thing. checkPreview is the buildability
 	// check for one repository; checkBackend is the backend check for one
 	// repository (nil: it has a backend preview); webPreviewDeps builds a
-	// deploy's backend deps around its preview record; cacheExists says
+	// deploy's backend deps around its preview record and the stage's
+	// webDeploys; cacheExists says
 	// whether the Step's cache volume is still there (never asked with a
 	// jobCache).
 	checkPreview   func(repository string) agenttools.RunnerBuiltPreviewCheck
 	checkBackend   func(repository string) error
-	webPreviewDeps func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps
+	webPreviewDeps func(record *agenttools.PreviewRecord, deploys *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps
 	cacheExists    func(name string) bool
 	// sendTestUsers sends a backend preview's test users (nil:
 	// TaskPreviews.SaveTestUsersV1).

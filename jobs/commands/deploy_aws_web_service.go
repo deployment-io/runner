@@ -2008,6 +2008,11 @@ func deployAwsWebService(parameters map[string]interface{}, logsWriter io.Writer
 	if err != nil {
 		return parameters, err
 	}
+	if opts.previewStack {
+		// The backend preview's deployer remembers what it deployed
+		// (webPreviewDeploys); its parameters map is its own.
+		jobs.SetParameterValue(parameters, parameters_enums.TaskDefinitionArn, taskDefinitionArn)
+	}
 
 	buildID, err := jobs.GetParameterValue[string](parameters, parameters_enums.BuildID)
 	if err != nil {

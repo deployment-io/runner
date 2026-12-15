@@ -250,7 +250,7 @@ func configureRebuild(f *fakeStackOps, sites, backends []string, rec *recordedSe
 			return errors.New("not a web service")
 		}
 		d.stackOps = f.ops()
-		d.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+		d.webPreviewDeps = func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 			return &agenttools.DeployWebServicePreviewDeps{Record: record, LogsWriter: d.logsWriter}
 		}
 		d.sendTestUsers = rec.send
@@ -418,7 +418,7 @@ func TestRebuildStackSavesTestUsersAndSendsEventsForTheJob(t *testing.T) {
 	d, logs := rebuildTestDeployer(t, f, names, []string{"0-web"}, []string{"1-api", "2-billing", "3-orders", "4-users"})
 	deps, entries := b.deps(t, d.workDirHost, names, logs)
 	d.ctx.Entries = entries
-	d.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+	d.webPreviewDeps = func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 		dd := *deps
 		dd.Record = record
 		return &dd

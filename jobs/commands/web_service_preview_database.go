@@ -200,6 +200,9 @@ func previewDatabaseHost(parameters map[string]interface{}, namespaceName string
 // webPreviewDatabase is a deployed preview database, as the API preview needs it.
 type webPreviewDatabase struct {
 	host string
+	// kept is true when the database already running was kept, with its data,
+	// instead of deployed.
+	kept bool
 }
 
 // setWebPreviewDatabaseParameters points the API preview's parameters at its
@@ -302,14 +305,15 @@ func deployWebPreviewDatabase(stackGroupID string, apiParameters map[string]inte
 	buildDir, _ := commandUtils.GetRepositoryDirectoryPath(parameters)
 	// The deploy removes it when it ends; a kept database never deploys.
 	defer os.RemoveAll(buildDir)
-	if err = deployPreviewDatabaseIfChanged(parameters, in.Database.Engine, in.Database.Image, stackGroupID, in.Logs); err != nil {
+	kept, err := deployPreviewDatabaseIfChanged(parameters, in.Database.Engine, in.Database.Image, stackGroupID, in.Logs)
+	if err != nil {
 		return webPreviewDatabase{}, err
 	}
 	host, err := previewDatabaseHost(parameters, in.Settings.NamespaceName)
 	if err != nil {
 		return webPreviewDatabase{}, err
 	}
-	return webPreviewDatabase{host: host}, nil
+	return webPreviewDatabase{host: host, kept: kept}, nil
 }
 
 // ensureWebPreviewStack is webPreviewSteps.stack in production: the Task's stack
@@ -383,31 +387,31 @@ func newPreviewDatabaseParameters(apiParameters map[string]interface{}, in agent
 // deployPreviewDatabaseIfChanged deploys the database unless its service already
 // runs image (then its data and schema are kept; the preview migrate command, if
 // set, applies new migrations). A first deploy, or a changed engine or version, deploys a
-// fresh, empty database.
-func deployPreviewDatabaseIfChanged(parameters map[string]interface{}, engine, image, securityGroupID string, logsWriter io.Writer) error {
+// fresh, empty database. kept is true when it kept the running one.
+func deployPreviewDatabaseIfChanged(parameters map[string]interface{}, engine, image, securityGroupID string, logsWriter io.Writer) (kept bool, err error) {
 	ecsClient, err := getPreviewDatabaseECSClient(parameters)
 	if err != nil {
-		return err
+		return false, err
 	}
 	clusterArn, err := jobs.GetParameterValue[string](parameters, parameters_enums.EcsClusterArn)
 	if err != nil {
-		return err
+		return false, err
 	}
 	serviceName, err := aws_utils.GetEcsServiceName(parameters)
 	if err != nil {
-		return err
+		return false, err
 	}
 	unchanged, err := previewDatabaseUnchanged(ecsClient, clusterArn, serviceName, image, securityGroupID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if unchanged {
 		io.WriteString(logsWriter, fmt.Sprintf("Preview database: keeping the running %s and its data\n", image))
-		return nil
+		return true, nil
 	}
 	io.WriteString(logsWriter, fmt.Sprintf("Preview database: deploying %s\n", image))
 	_, err = runPreviewDatabaseDeploy(parameters, logsWriter, engine)
-	return err
+	return false, err
 }
 
 // Swapped by tests so the re-deploy decision runs without AWS.

@@ -326,9 +326,12 @@ func TestDeployPreviewDatabaseIfChanged(t *testing.T) {
 				t.Fatal(err)
 			}
 			var logs bytes.Buffer
-			err = deployPreviewDatabaseIfChanged(p, "postgres", image, "sg-pvsg", &logs)
+			kept, err := deployPreviewDatabaseIfChanged(p, "postgres", image, "sg-pvsg", &logs)
 			if (err != nil) != tc.wantErr || (deployed == 1) != tc.wantDeploy {
 				t.Errorf("err %v, deployed %d times; want deploy %v", err, deployed, tc.wantDeploy)
+			}
+			if wantKept := !tc.wantDeploy && !tc.wantErr; kept != wantKept {
+				t.Errorf("kept = %v; want %v", kept, wantKept)
 			}
 			if tc.ecs.calls[0] != "DescribeServices es-"+testDatabasePreviewID {
 				t.Errorf("calls %v", tc.ecs.calls)
@@ -401,7 +404,7 @@ func (f *fakeWebPreviewSteps) databaseStep(fail error) func(string, map[string]i
 		if fail != nil {
 			return webPreviewDatabase{}, fail
 		}
-		return webPreviewDatabase{host: "pv-db-db01.previews-1b2c"}, nil
+		return webPreviewDatabase{host: "pv-db-db01.previews-1b2c", kept: f.databaseKept}, nil
 	}
 }
 

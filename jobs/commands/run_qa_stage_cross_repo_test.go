@@ -797,7 +797,7 @@ func TestCrossRepoHookOnlyInTheStackPath(t *testing.T) {
 	stage := backendGateStage(t, &logs, []string{"0-web", "1-api"}, []string{"0-web"}, []string{"1-api"})
 	stage.backends = []string{"1-api"}
 	stage.linkedBackends = []linkedBackend{{backendDir: "1-api", ecosystem: &linkTestEcosystem{}}}
-	stage.webPreviewDeps = func(record *agenttools.PreviewRecord) *agenttools.DeployWebServicePreviewDeps {
+	stage.webPreviewDeps = func(record *agenttools.PreviewRecord, _ *webPreviewDeploys) *agenttools.DeployWebServicePreviewDeps {
 		return &agenttools.DeployWebServicePreviewDeps{Record: record, LogsWriter: io.Discard}
 	}
 	var hooked []bool
