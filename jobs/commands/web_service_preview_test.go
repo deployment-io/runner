@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/deployment-io/deployment-runner-kit/enums/build_enums"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	ecsTypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
@@ -341,12 +344,32 @@ type fakeWebPreviewSteps struct {
 	keepEcs      *fakePreDeployEcs
 	keepLogs     *fakePreDeployLogs
 	keptBuildIDs []string
-	// databaseKept is what the database step reports.
-	databaseKept bool
+	// databaseKept is what the database's keep check reports; databaseDeploys
+	// counts its deploys.
+	databaseKept    bool
+	databaseDeploys int
+	// loadBalancers counts the load balancer step's runs; loadBalancerErr fails
+	// it, and loadBalancerDNS is what it reports ready.
+	loadBalancers   int
+	loadBalancerErr error
+	loadBalancerDNS string
+	// hook, when set, is called as each step ("database deploy", "build",
+	// "upload", "loadBalancer", "deploy") starts, outside the fake's lock; the
+	// func it returns, once the step has ended.
+	hook func(name string) func()
+}
+
+// startHook calls f.hook for the step name, returning what to call when it ends.
+func (f *fakeWebPreviewSteps) startHook(name string) func() {
+	if f.hook == nil {
+		return func() {}
+	}
+	return f.hook(name)
 }
 
 func (f *fakeWebPreviewSteps) step(name string) webPreviewStep {
 	return func(p map[string]interface{}, logs io.Writer) (map[string]interface{}, error) {
+		defer f.startHook(name)()
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.calls = append(f.calls, name)
@@ -383,10 +406,35 @@ func (f *fakeWebPreviewSteps) deployStep() webPreviewDeployStep {
 	}
 }
 
+// loadBalancerStep is the load balancer step: it sets the load balancer's ids
+// and reports f.loadBalancerDNS ready, without recording a call (it runs beside
+// the build).
+func (f *fakeWebPreviewSteps) loadBalancerStep() func(map[string]interface{}, io.Writer, func(string)) (map[string]interface{}, error) {
+	return func(p map[string]interface{}, logs io.Writer, ready func(string)) (map[string]interface{}, error) {
+		defer f.startHook("loadBalancer")()
+		f.mu.Lock()
+		f.loadBalancers++
+		f.logs["loadBalancer"] = logs
+		dns, err := f.loadBalancerDNS, f.loadBalancerErr
+		f.mu.Unlock()
+		if ready != nil && dns != "" {
+			ready(dns)
+		}
+		if err != nil {
+			return p, err
+		}
+		jobs.SetParameterValue(p, parameters_enums.AlbSecurityGroupId, "sg-alb")
+		jobs.SetParameterValue(p, parameters_enums.LoadBalancerArn, "arn:lb")
+		jobs.SetParameterValue(p, parameters_enums.TargetGroupArn, "arn:tg")
+		return p, nil
+	}
+}
+
 func (f *fakeWebPreviewSteps) steps() webPreviewSteps {
 	f.logs = map[string]io.Writer{}
 	return webPreviewSteps{
 		build: f.step("build"), upload: f.step("upload"), deploy: f.deployStep(),
+		loadBalancer: f.loadBalancerStep(),
 		stack: func(taskID string, _ map[string]interface{}, _ agenttools.WebServicePreviewDeployInput, port int64) (string, bool, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -471,11 +519,18 @@ func TestWebPreviewDeployRunsProductionStepsInOrder(t *testing.T) {
 	if got := strings.Join(fake.calls, ","); got != "stack task-1 0,build,upload,deploy,dns" {
 		t.Errorf("steps = %s", got)
 	}
-	if fake.logs["build"] != &buildLogs || fake.logs["upload"] != &logs || fake.logs["deploy"] != &logs {
-		t.Error("the build must write to the build log only, the other steps to the deploy log")
+	for name, want := range map[string]*bytes.Buffer{"build": &buildLogs, "upload": &logs, "loadBalancer": &logs, "deploy": &logs} {
+		before := want.Len()
+		io.WriteString(fake.logs[name], name+" wrote\n")
+		if want.Len() == before || (want == &buildLogs) == strings.Contains(logs.String(), name+" wrote") {
+			t.Errorf("the %s step's log reaches the wrong buffer", name)
+		}
+	}
+	if fake.loadBalancers != 1 {
+		t.Errorf("the load balancer step ran %d times", fake.loadBalancers)
 	}
 	if reflect.ValueOf(fake.seen[0]).Pointer() != reflect.ValueOf(fake.seen[2]).Pointer() {
-		t.Error("the steps don't share one map")
+		t.Error("the deploy step didn't get the image's map")
 	}
 	if dir, err := commandUtils.GetRepositoryDirectoryPath(fake.seen[0]); err != nil || dir != buildDir {
 		t.Errorf("MarkDeploymentDone would remove %q (%v), want the build copy %s", dir, err, buildDir)
@@ -671,8 +726,8 @@ func TestWebServiceDeployEntryPointsOptions(t *testing.T) {
 	if _, err := deployAwsWebServicePreview(map[string]interface{}{}, io.Discard, seed); err != nil {
 		t.Fatal(err)
 	}
-	want := []ecsServiceDeployOptions{{}, {skipServiceStableWait: true, previewStack: true, noCircuitBreaker: true},
-		{skipServiceStableWait: true, previewStack: true, noCircuitBreaker: true, previewSeed: seed}}
+	want := []ecsServiceDeployOptions{{}, {skipServiceStableWait: true, previewStack: true, noCircuitBreaker: true, previewLoadBalancerReady: true},
+		{skipServiceStableWait: true, previewStack: true, noCircuitBreaker: true, previewSeed: seed, previewLoadBalancerReady: true}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("options = %+v, want production waiting in the default group and the preview not waiting, in its stack group", got)
 	}
@@ -761,8 +816,13 @@ func TestPreviewStoreMapsWebFields(t *testing.T) {
 	}
 	dto := previewUpdateDto("p", agenttools.PreviewState{CloudFrontDistributionID: "E1", CloudFrontDistributionArn: "arn:E1", CloudFrontDomainName: "d1", EcsServiceArn: "svc"})
 	if dto.ID != "p" || dto.CloudfrontDistributionID != "E1" || dto.CloudfrontDistributionArn != "arn:E1" ||
-		dto.CloudfrontDistributionDomainName != "d1" || dto.EcsServiceArn != "svc" || dto.LoadBalancerArn != "" {
+		dto.CloudfrontDistributionDomainName != "d1" || dto.EcsServiceArn != "svc" || dto.LoadBalancerArn != "" ||
+		dto.Status != build_enums.Success {
 		t.Errorf("dto = %+v", dto)
+	}
+	// Saved while the deploy runs: the status is left as it is.
+	if dto := previewUpdateDto("p", agenttools.PreviewState{CloudFrontDistributionID: "E1", KeepStatus: true}); dto.Status != 0 || dto.CloudfrontDistributionID != "E1" {
+		t.Errorf("dto = %+v; want the distribution without a status", dto)
 	}
 	deps := buildWebServicePreviewDeps(commandUtils.TaskJobContext{OrganizationID: "o", TaskID: "t"}, webPreviewJobParameters(t), t.TempDir(), io.Discard, nil)
 	if store := deps.Store.(taskPreviewStore); store.serviceType != task_previews.ServiceTypeWebService {
@@ -1031,5 +1091,383 @@ func TestWebServicePreviewDepsSaveTestUsers(t *testing.T) {
 	tools.web.SaveTestUsers("p1", []agenttools.PreviewTestUser{{Role: "admin", Email: "qa-admin-p1@example.com", Password: "pw"}})
 	if len(rec.calls) != 1 || rec.orgs[0] != "o" || rec.calls[0].TaskID != "t" || rec.calls[0].JobID != "job-7" || rec.calls[0].PreviewID != "p1" || len(rec.calls[0].Users) != 1 {
 		t.Errorf("calls = %+v", rec.calls)
+	}
+}
+
+// --- the branches -------------------------------------------------------------
+
+// stepTimeline is a fakeWebPreviewSteps hook recording when each step starts
+// and ends. Each step in together, once started, waits until all of them have
+// started; a step in after, once it returned, waits until the step it names has
+// ended before it ends.
+type stepTimeline struct {
+	t        *testing.T
+	together map[string]bool
+	after    map[string]string
+
+	mu      sync.Mutex
+	events  []string
+	started int
+	all     chan struct{}
+	ended   map[string]chan struct{}
+}
+
+func newStepTimeline(t *testing.T, together []string, after map[string]string) *stepTimeline {
+	tl := &stepTimeline{t: t, together: map[string]bool{}, after: after, all: make(chan struct{}), ended: map[string]chan struct{}{}}
+	for _, name := range together {
+		tl.together[name] = true
+	}
+	for _, name := range []string{"database deploy", "build", "upload", "loadBalancer", "deploy"} {
+		tl.ended[name] = make(chan struct{})
+	}
+	return tl
+}
+
+func (tl *stepTimeline) record(event string) {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	tl.events = append(tl.events, event)
+}
+
+func (tl *stepTimeline) wait(ch <-chan struct{}, what string) {
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		tl.t.Errorf("timed out waiting for %s", what)
+	}
+}
+
+func (tl *stepTimeline) hook(name string) func() {
+	tl.record("start " + name)
+	if tl.together[name] {
+		tl.mu.Lock()
+		tl.started++
+		if tl.started == len(tl.together) {
+			close(tl.all)
+		}
+		tl.mu.Unlock()
+		tl.wait(tl.all, name+": the other branches to start")
+	}
+	return func() {
+		if other, ok := tl.after[name]; ok {
+			tl.wait(tl.ended[other], name+": "+other+" to end")
+		}
+		tl.record("end " + name)
+		close(tl.ended[name])
+	}
+}
+
+// index is the position of event in the timeline, -1 when it never happened.
+func (tl *stepTimeline) index(event string) int {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	for i, e := range tl.events {
+		if e == event {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestWebPreviewDeployRunsItsBranchesTogether(t *testing.T) {
+	buildDir, org := webPreviewBuildDir(t)
+	in := testWebPreviewInput(buildDir)
+	in.Database = testPreviewDatabase("postgres", "", "DATABASE_URL")
+	in.Service.DockerBuildArgs = append(in.Service.DockerBuildArgs, "DATABASE_URL")
+	in.Settings.Variables["DATABASE_URL"] = "wired"
+	in.WiredNames = []string{"DATABASE_URL"}
+	tl := newStepTimeline(t, []string{"database deploy", "build", "loadBalancer"}, nil)
+	fake := &fakeWebPreviewSteps{hook: tl.hook}
+	steps := fake.steps()
+	steps.database = fake.databaseStep(nil)
+	if _, err := testWebPreviewDeployer(org, steps).deploy(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	deploy := tl.index("start deploy")
+	for _, branch := range []string{"database deploy", "upload", "loadBalancer"} {
+		if end := tl.index("end " + branch); end < 0 || end > deploy {
+			t.Errorf("the deploy step started before %s ended: %v", branch, tl.events)
+		}
+	}
+	// The build got the database's address in its environment and build args.
+	url := "postgresql://preview:preview@pv-db-db01.previews-1b2c:5432/preview"
+	build := fake.seen[0]
+	if env := paramValue(t, build, parameters_enums.EnvironmentVariables).(string); !strings.Contains(env, "DATABASE_URL="+url+"\n") {
+		t.Errorf("the build's environment = %q", env)
+	}
+	if args, err := commandUtils.GetDockerBuildArgs(build); err != nil || args["DATABASE_URL"] == nil || *args["DATABASE_URL"] != url {
+		t.Errorf("the build's args = %v, %v", args, err)
+	}
+	// The deploy step got the load balancer's ids.
+	deployed := fake.seen[len(fake.seen)-1]
+	for k, want := range map[parameters_enums.Key]string{parameters_enums.AlbSecurityGroupId: "sg-alb",
+		parameters_enums.LoadBalancerArn: "arn:lb", parameters_enums.TargetGroupArn: "arn:tg"} {
+		if got, _ := jobs.GetParameterValue[string](deployed, k); got != want {
+			t.Errorf("the deploy step's %s = %q, want %q", k, got, want)
+		}
+	}
+}
+
+func TestWebPreviewDeployWithoutADatabaseToDeploy(t *testing.T) {
+	buildDir, org := webPreviewBuildDir(t)
+	for _, kept := range []bool{false, true} {
+		in := testWebPreviewInput(buildDir)
+		var logs bytes.Buffer
+		in.Logs = &logs
+		if kept {
+			in.Database = testPreviewDatabase("postgres", "", "DATABASE_URL")
+		}
+		tl := newStepTimeline(t, []string{"build", "loadBalancer"}, nil)
+		fake := &fakeWebPreviewSteps{hook: tl.hook, databaseKept: kept}
+		steps := fake.steps()
+		steps.database = fake.databaseStep(nil)
+		if _, err := testWebPreviewDeployer(org, steps).deploy(context.Background(), in); err != nil {
+			t.Fatal(err)
+		}
+		if fake.databaseDeploys != 0 || tl.index("start database deploy") >= 0 {
+			t.Errorf("kept %v: the database was deployed", kept)
+		}
+		keeping := strings.Count(logs.String(), "Preview database: keeping the running ")
+		if kept && keeping != 1 || !kept && keeping != 0 {
+			t.Errorf("kept %v: logs %q", kept, logs.String())
+		}
+	}
+}
+
+// A failed branch fails the deploy only once every branch ended, with the
+// first failure in the order database, image, load balancer.
+func TestWebPreviewDeployBranchFailures(t *testing.T) {
+	buildDir, org := webPreviewBuildDir(t)
+	databaseErr := "The backend preview's deploy failed: the preview database: ECS said no"
+	for _, tc := range []struct {
+		name         string
+		database     bool
+		databaseFail bool
+		fail         string // the image step that fails
+		loadBalancer bool   // the load balancer step fails
+		after        map[string]string
+		want         string
+	}{
+		{name: "the database", database: true, databaseFail: true,
+			after: map[string]string{"upload": "database deploy", "loadBalancer": "database deploy"}, want: databaseErr},
+		{name: "the build, the load balancer still running", fail: "build",
+			after: map[string]string{"loadBalancer": "build"}, want: "The backend preview's deploy failed: build broke"},
+		{name: "the database after the build", database: true, databaseFail: true, fail: "build",
+			after: map[string]string{"database deploy": "build"}, want: databaseErr},
+		{name: "the build after the load balancer", fail: "build", loadBalancer: true,
+			after: map[string]string{"build": "loadBalancer"}, want: "The backend preview's deploy failed: build broke"},
+		{name: "the load balancer", loadBalancer: true, want: "The backend preview's deploy failed: no load balancer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := testWebPreviewInput(buildDir)
+			if tc.database {
+				in.Database = testPreviewDatabase("postgres", "", "DATABASE_URL")
+			}
+			tl := newStepTimeline(t, nil, tc.after)
+			fake := &fakeWebPreviewSteps{hook: tl.hook, fail: tc.fail, stackCreated: true}
+			if tc.loadBalancer {
+				fake.loadBalancerErr = errors.New("no load balancer")
+			}
+			steps := fake.steps()
+			var databaseFail error
+			if tc.databaseFail {
+				databaseFail = errors.New("ECS said no")
+			}
+			steps.database = fake.databaseStep(databaseFail)
+			// Only the load balancer's own failure is recorded here, once every
+			// branch has ended; the build's and the database's steps record theirs.
+			var marked []string
+			steps.loadBalancerFailed = func(p map[string]interface{}, err error) {
+				if dir, _ := commandUtils.GetRepositoryDirectoryPath(p); dir != buildDir {
+					t.Errorf("recorded on parameters for %q, want the build's %q", dir, buildDir)
+				}
+				marked = append(marked, fmt.Sprintf("%v; ended %v", err, tl.events))
+			}
+			_, err := testWebPreviewDeployer(org, steps).deploy(context.Background(), in)
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("err %v, want %s", err, tc.want)
+			}
+			wantMarked := 0
+			if tc.loadBalancer && tc.fail == "" && !tc.databaseFail {
+				wantMarked = 1
+			}
+			if len(marked) != wantMarked {
+				t.Errorf("the load balancer's failure was recorded %d times, want %d: %v", len(marked), wantMarked, marked)
+			}
+			for step := range tc.after {
+				if tl.index("end "+step) < 0 {
+					t.Errorf("the deploy returned before %s ended: %v", step, tl.events)
+				}
+			}
+			if containsCall(fake.calls, "deploy") {
+				t.Errorf("the deploy step ran: %v", fake.calls)
+			}
+			if fake.calls[len(fake.calls)-1] != "removeStack sg-pvsg" {
+				t.Errorf("the stack group this deploy created wasn't removed: %v", fake.calls)
+			}
+		})
+	}
+}
+
+// deployAwsWebService after the load balancer step (previewLoadBalancerReady,
+// its ids in the parameters) makes no request before its task definition: no
+// load balancer created or waited for, no rule or drain set again.
+func TestDeployAwsWebServiceLoadBalancerAfterItsStep(t *testing.T) {
+	p, err := buildWebPreviewParameters(testWebPreviewParametersInput("/tmp/orgns/b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ec2HTTP := &fakeELBHTTP{}
+	elbHTTP := &fakeELBHTTP{waiter: make(chan struct{})}
+	close(elbHTTP.waiter)
+	oldEC2, oldElb := awsWebServiceEC2Client, awsWebServiceElbClient
+	t.Cleanup(func() { awsWebServiceEC2Client, awsWebServiceElbClient = oldEC2, oldElb })
+	awsWebServiceEC2Client = func(map[string]interface{}) (*ec2.Client, error) {
+		return ec2.New(ec2.Options{Region: "us-east-1", HTTPClient: ec2HTTP, Credentials: aws.AnonymousCredentials{},
+			BaseEndpoint: aws.String("http://ec2.test"), RetryMaxAttempts: 1}), nil
+	}
+	awsWebServiceElbClient = func(map[string]interface{}) (*elasticloadbalancingv2.Client, error) {
+		return fakeELBClient(elbHTTP), nil
+	}
+	jobs.SetParameterValue(p, parameters_enums.TaskSecurityGroupIds, stringsToPrimitiveA([]string{"sg-pvsg"}))
+	jobs.SetParameterValue(p, parameters_enums.AlbSecurityGroupId, "sg-alb")
+	jobs.SetParameterValue(p, parameters_enums.LoadBalancerArn, "arn:lb")
+	jobs.SetParameterValue(p, parameters_enums.TargetGroupArn, "arn:tg")
+
+	opts := ecsServiceDeployOptions{previewStack: true, previewLoadBalancerReady: true}
+	tg, err := deployAwsWebServiceLoadBalancer(p, io.Discard, opts)
+	if err != nil || tg != "arn:tg" {
+		t.Errorf("got %s, %v; want arn:tg", tg, err)
+	}
+	if len(ec2HTTP.actions) != 0 || len(elbHTTP.actions) != 0 {
+		t.Errorf("requests: EC2 %v, ELB %v; want none", ec2HTTP.actions, elbHTTP.actions)
+	}
+
+	// Without the load balancer step, a preview's deploy sets the stack
+	// group's rule itself (the fake EC2 API refuses it).
+	opts.previewLoadBalancerReady = false
+	if _, err := deployAwsWebServiceLoadBalancer(p, io.Discard, opts); err == nil || len(ec2HTTP.actions) == 0 {
+		t.Errorf("err %v, EC2 requests %v; want the rule's request and its error", err, ec2HTTP.actions)
+	}
+	if len(elbHTTP.actions) != 0 {
+		t.Errorf("ELB requests %v", elbHTTP.actions)
+	}
+}
+
+// LoadBalancerReady gets the load balancer's DNS name once, while its step
+// still runs.
+func TestWebPreviewDeployLoadBalancerReady(t *testing.T) {
+	buildDir, org := webPreviewBuildDir(t)
+	fake := &fakeWebPreviewSteps{loadBalancerDNS: "alb-x.elb.amazonaws.com"}
+	steps := fake.steps()
+	lb := steps.loadBalancer
+	var mu sync.Mutex
+	var got []string
+	running := false
+	steps.loadBalancer = func(p map[string]interface{}, logs io.Writer, ready func(string)) (map[string]interface{}, error) {
+		mu.Lock()
+		running = true
+		mu.Unlock()
+		defer func() { mu.Lock(); running = false; mu.Unlock() }()
+		// Its DNS name again, as a found load balancer would report it.
+		ready("alb-x.elb.amazonaws.com")
+		return lb(p, logs, ready)
+	}
+	in := testWebPreviewInput(buildDir)
+	in.LoadBalancerReady = func(dns string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !running {
+			t.Error("LoadBalancerReady was called outside the load balancer step")
+		}
+		got = append(got, dns)
+	}
+	if _, err := testWebPreviewDeployer(org, steps).deploy(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []string{"alb-x.elb.amazonaws.com"}) {
+		t.Errorf("LoadBalancerReady got %v; want the DNS name once", got)
+	}
+	// A deploy without it set works as well.
+	in.LoadBalancerReady = nil
+	if _, err := testWebPreviewDeployer(org, fake.steps()).deploy(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeELBHTTP answers the ELB API's CreateTargetGroup and CreateLoadBalancer,
+// and the availability waiter's DescribeLoadBalancers (by ARN), once waiter is
+// closed, with an active load balancer. Every other request fails as not
+// found, so createAlbIfNeeded ends at CreateListener.
+type fakeELBHTTP struct {
+	mu      sync.Mutex
+	actions []string
+	waiter  chan struct{}
+}
+
+func (f *fakeELBHTTP) Do(r *http.Request) (*http.Response, error) {
+	body, _ := io.ReadAll(r.Body)
+	form, _ := url.ParseQuery(string(body))
+	action := form.Get("Action")
+	f.mu.Lock()
+	f.actions = append(f.actions, action)
+	f.mu.Unlock()
+	reply := func(status int, xml string) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"text/xml"}},
+			Body: io.NopCloser(strings.NewReader(xml)), Request: r}, nil
+	}
+	ok := func(inner string) (*http.Response, error) {
+		return reply(200, "<"+action+"Response><"+action+"Result>"+inner+"</"+action+"Result></"+action+"Response>")
+	}
+	switch {
+	case action == "CreateTargetGroup":
+		return ok("<TargetGroups><member><TargetGroupArn>arn:tg</TargetGroupArn></member></TargetGroups>")
+	case action == "CreateLoadBalancer":
+		return ok("<LoadBalancers><member><LoadBalancerArn>arn:lb</LoadBalancerArn><DNSName>alb-new.elb.amazonaws.com</DNSName></member></LoadBalancers>")
+	case action == "DescribeLoadBalancers" && form.Get("LoadBalancerArns.member.1") != "":
+		<-f.waiter
+		return ok("<LoadBalancers><member><LoadBalancerArn>arn:lb</LoadBalancerArn><State><Code>active</Code></State></member></LoadBalancers>")
+	}
+	return reply(400, "<ErrorResponse><Error><Type>Sender</Type><Code>NotFound</Code><Message>none</Message></Error></ErrorResponse>")
+}
+
+func fakeELBClient(f *fakeELBHTTP) *elasticloadbalancingv2.Client {
+	return elasticloadbalancingv2.New(elasticloadbalancingv2.Options{
+		Region: "us-east-1", HTTPClient: f, Credentials: aws.AnonymousCredentials{},
+		BaseEndpoint: aws.String("http://elb.test"), RetryMaxAttempts: 1,
+	})
+}
+
+func TestCreateAlbIfNeededNotifying(t *testing.T) {
+	p, err := buildWebPreviewParameters(testWebPreviewParametersInput("/tmp/orgns/b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A new load balancer: its DNS name from CreateLoadBalancer's reply, before
+	// the wait until it is available ends.
+	f := &fakeELBHTTP{waiter: make(chan struct{})}
+	var got []string
+	ready := func(dns string) {
+		got = append(got, dns)
+		close(f.waiter)
+	}
+	if _, _, err := createAlbIfNeededNotifying(p, fakeELBClient(f), "sg-alb", io.Discard, ready); err == nil {
+		t.Error("the fake's CreateListener fails; want its error")
+	}
+	if !reflect.DeepEqual(got, []string{"alb-new.elb.amazonaws.com"}) {
+		t.Errorf("ready got %v", got)
+	}
+	if strings.Count(strings.Join(f.actions, ","), "CreateLoadBalancer") != 1 {
+		t.Errorf("actions %v", f.actions)
+	}
+
+	// The load balancer named in the parameters (the load balancer step's, or
+	// one on record): returned as it is, with no request and no wait.
+	jobs.SetParameterValue(p, parameters_enums.LoadBalancerArn, "arn:lb")
+	jobs.SetParameterValue(p, parameters_enums.TargetGroupArn, "arn:tg")
+	f = &fakeELBHTTP{}
+	lb, tg, err := createAlbIfNeeded(p, fakeELBClient(f), "sg-alb", io.Discard)
+	if err != nil || lb != "arn:lb" || tg != "arn:tg" || len(f.actions) != 0 {
+		t.Errorf("got %s, %s, %v; requests %v", lb, tg, err, f.actions)
 	}
 }

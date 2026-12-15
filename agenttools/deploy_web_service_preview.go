@@ -179,6 +179,12 @@ type WebServicePreviewDeployInput struct {
 	// print the preview configuration. Logs gets every later step's.
 	BuildLogs io.Writer
 	Logs      io.Writer
+	// LoadBalancerReady, when set, is called at most once, from any goroutine,
+	// with the DNS name of the preview's load balancer as soon as it is known,
+	// before the deploy waits for the load balancer to be available. Not called
+	// by a deploy that creates no load balancer (one that keeps the running
+	// preview).
+	LoadBalancerReady func(dns string)
 }
 
 // WebServicePreviewDeployOutput is what a deploy that got as far as the load balancer
@@ -628,8 +634,19 @@ func deployWebServicePreviewAs(ctx context.Context, deps DeployWebServicePreview
 	}
 
 	var tail bytes.Buffer
-	logs := io.MultiWriter(deps.LogsWriter, &tail)
+	// The distribution may be created while the deploy runs (earlyDistribution),
+	// writing to the same logs: one lock serializes every write to them until
+	// both have ended.
+	writers := SerializedWriters(deps.LogsWriter, io.MultiWriter(deps.LogsWriter, &tail))
+	stepLogs, logs := writers[0], writers[1]
 	io.WriteString(deps.LogsWriter, fmt.Sprintf("Backend preview: %s built by deployment.io like %s\n", p.serviceName, webServiceDeploymentName(p.service)))
+	target := webPreviewTarget{previewID: previewID, existing: existing, alias: alias}
+	var early *earlyWebPreviewDistribution
+	var loadBalancerReady func(dns string)
+	if existing.CloudFrontDistributionID == "" {
+		early = newEarlyWebPreviewDistribution(ctx, deps, target, logs)
+		loadBalancerReady = early.ready
+	}
 	out, err := deps.Deploy(ctx, WebServicePreviewDeployInput{
 		PreviewID:     previewID,
 		ServiceKey:    p.serviceName,
@@ -641,10 +658,17 @@ func deployWebServicePreviewAs(ctx context.Context, deps DeployWebServicePreview
 		Database:      database,
 		Seed:          seed,
 		WiredNames:    wiredNames(p.wired),
-		BuildLogs:     deps.LogsWriter,
+		BuildLogs:     stepLogs,
 		Logs:          logs,
+
+		LoadBalancerReady: loadBalancerReady,
 	})
+	// From here on nothing writes to the logs but this goroutine.
+	earlyStarted := early.wait()
 	if err != nil {
+		if earlyStarted && early.err != nil {
+			io.WriteString(deps.LogsWriter, fmt.Sprintf("Couldn't create the backend preview's CloudFront distribution: %s\n", early.err))
+		}
 		return WebServicePreviewDeployed{}, webPreviewDeployFailure(err, database, deps.LogsWriter, tail.Bytes())
 	}
 	var databaseResult *previewDatabaseResult
@@ -654,7 +678,21 @@ func deployWebServicePreviewAs(ctx context.Context, deps DeployWebServicePreview
 		logPreviewDatabaseMigrations(deps.LogsWriter, migrations)
 		databaseResult = newPreviewDatabaseResult(database.PreviewDatabasePlan, migrations)
 	}
-	dist, err := ensureWebPreviewDistribution(ctx, deps, webPreviewTarget{previewID: previewID, existing: existing, loadBalancerDNS: out.LoadBalancerDNS, alias: alias}, logs)
+	var dist webPreviewDistribution
+	if earlyStarted {
+		dist, err = early.dist, early.err
+		if err == nil {
+			if early.dns != out.LoadBalancerDNS {
+				io.WriteString(deps.LogsWriter, fmt.Sprintf("Backend preview: the distribution was created in front of %s; the deploy's load balancer is %s. Keeping the distribution.\n", early.dns, out.LoadBalancerDNS))
+			}
+			// Saved while the deploy ran without its status; the deploy
+			// succeeded, so save it as a distribution created after it is.
+			deps.Store.SavePreview(previewID, dist.savedState())
+		}
+	} else {
+		target.loadBalancerDNS = out.LoadBalancerDNS
+		dist, err = ensureWebPreviewDistribution(ctx, deps, target, logs)
+	}
 	if err != nil {
 		return WebServicePreviewDeployed{}, webPreviewFailureWithDetails(err, databaseResult, tail.Bytes())
 	}
@@ -794,6 +832,71 @@ type webPreviewTarget struct {
 	existing        PreviewState
 	loadBalancerDNS string
 	alias           *PreviewHostname
+	// deployRunning: the deploy is still running, so a distribution created
+	// now is saved without marking the deploy successful (KeepStatus).
+	deployRunning bool
+}
+
+// earlyWebPreviewDistribution is the distribution of a preview with none on
+// record, created (ensureWebPreviewDistribution, which saves it on the preview
+// record) as soon as the deploy knows its load balancer's DNS name, while the
+// deploy goes on.
+type earlyWebPreviewDistribution struct {
+	create func(dns string) (webPreviewDistribution, error)
+	done   chan struct{}
+
+	mu      sync.Mutex
+	started bool
+	waited  bool
+
+	// Set before done is closed.
+	dns  string
+	dist webPreviewDistribution
+	err  error
+}
+
+func newEarlyWebPreviewDistribution(ctx context.Context, deps DeployWebServicePreviewDeps, t webPreviewTarget, logs io.Writer) *earlyWebPreviewDistribution {
+	return &earlyWebPreviewDistribution{
+		create: func(dns string) (webPreviewDistribution, error) {
+			t.loadBalancerDNS = dns
+			t.deployRunning = true
+			return ensureWebPreviewDistribution(ctx, deps, t, logs)
+		},
+		done: make(chan struct{}),
+	}
+}
+
+// ready is WebServicePreviewDeployInput.LoadBalancerReady: the first call
+// starts creating the distribution in front of dns; later calls, and any after
+// wait, do nothing.
+func (e *earlyWebPreviewDistribution) ready(dns string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.started || e.waited {
+		return
+	}
+	e.started = true
+	e.dns = dns
+	go func() {
+		defer close(e.done)
+		e.dist, e.err = e.create(dns)
+	}()
+}
+
+// wait waits for the distribution's creation when ready started it, and
+// reports whether it did. Nil e: none was to be created early.
+func (e *earlyWebPreviewDistribution) wait() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	e.waited = true
+	started := e.started
+	e.mu.Unlock()
+	if started {
+		<-e.done
+	}
+	return started
 }
 
 // ensureWebPreviewDistribution returns the preview's CloudFront distribution:
@@ -825,14 +928,21 @@ func ensureWebPreviewDistribution(ctx context.Context, deps DeployWebServicePrev
 	if err != nil {
 		return webPreviewDistribution{}, WebPreviewDeployFailed(err)
 	}
-	saved := PreviewState{
-		CloudFrontDistributionID:  dist.id,
-		CloudFrontDistributionArn: dist.arn,
-		CloudFrontDomainName:      dist.domain,
-	}
+	saved := dist.savedState()
 	deps.Distributions.remember(t.previewID, saved)
+	saved.KeepStatus = t.deployRunning
 	deps.Store.SavePreview(t.previewID, saved)
 	return dist, nil
+}
+
+// savedState is what ensureWebPreviewDistribution saves on the preview record
+// for d, a distribution it created.
+func (d webPreviewDistribution) savedState() PreviewState {
+	return PreviewState{
+		CloudFrontDistributionID:  d.id,
+		CloudFrontDistributionArn: d.arn,
+		CloudFrontDomainName:      d.domain,
+	}
 }
 
 // aliasWebPreviewDistribution gives the reused distribution id the alias,

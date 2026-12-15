@@ -2287,8 +2287,12 @@ func previewStateFromReply(reply task_previews.EnsureTaskPreviewReplyV1) agentto
 }
 
 // previewUpdateDto is the update that saves r onto the preview previewID. Fields r
-// leaves empty are left as they are.
+// leaves empty are left as they are; so is the status when r.KeepStatus is set.
 func previewUpdateDto(previewID string, r agenttools.PreviewState) deployments.UpdateDeploymentDtoV1 {
+	status := build_enums.Success
+	if r.KeepStatus {
+		status = 0
+	}
 	return deployments.UpdateDeploymentDtoV1{
 		ID:                               previewID,
 		CloudfrontDistributionID:         r.CloudFrontDistributionID,
@@ -2301,7 +2305,7 @@ func previewUpdateDto(previewID string, r agenttools.PreviewState) deployments.U
 		LoadBalancerArn:                  r.LoadBalancerArn,
 		LoadBalancerDns:                  r.LoadBalancerDns,
 		EcsServiceArn:                    r.EcsServiceArn,
-		Status:                           build_enums.Success,
+		Status:                           status,
 	}
 }
 

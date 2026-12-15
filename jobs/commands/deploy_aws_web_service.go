@@ -607,6 +607,15 @@ func getAlbListenerName(parameters map[string]interface{}, port int32) (string, 
 
 func createAlbIfNeeded(parameters map[string]interface{},
 	elbClient *elasticloadbalancingv2.Client, albSecurityGroupId string, logsWriter io.Writer) (loadBalancerArn string, targetGroupArn string, err error) {
+	return createAlbIfNeededNotifying(parameters, elbClient, albSecurityGroupId, logsWriter, nil)
+}
+
+// createAlbIfNeededNotifying is createAlbIfNeeded, calling ready (when not nil)
+// with the load balancer's DNS name as soon as it is known: from the load
+// balancer found, or from CreateLoadBalancer's reply before the wait until it
+// is available. Not called when the parameters already name the load balancer.
+func createAlbIfNeededNotifying(parameters map[string]interface{},
+	elbClient *elasticloadbalancingv2.Client, albSecurityGroupId string, logsWriter io.Writer, ready func(dns string)) (loadBalancerArn string, targetGroupArn string, err error) {
 
 	loadBalancerArnFromParams, err := jobs.GetParameterValue[string](parameters, parameters_enums.LoadBalancerArn)
 	if err == nil && len(loadBalancerArnFromParams) > 0 {
@@ -692,6 +701,9 @@ func createAlbIfNeeded(parameters map[string]interface{},
 	if describeLoadBalancersOutput != nil && len(describeLoadBalancersOutput.LoadBalancers) > 0 {
 		loadBalancerArn = aws.ToString(describeLoadBalancersOutput.LoadBalancers[0].LoadBalancerArn)
 		loadBalancerDns = aws.ToString(describeLoadBalancersOutput.LoadBalancers[0].DNSName)
+		if ready != nil && loadBalancerDns != "" {
+			ready(loadBalancerDns)
+		}
 	} else {
 		publicSubnets, err := jobs.GetParameterValue[primitive.A](parameters, parameters_enums.PublicSubnets)
 		if err != nil {
@@ -727,6 +739,9 @@ func createAlbIfNeeded(parameters map[string]interface{},
 			return "", "", err
 		}
 		loadBalancerArn = aws.ToString(createLoadBalancerOutput.LoadBalancers[0].LoadBalancerArn)
+		if dns := aws.ToString(createLoadBalancerOutput.LoadBalancers[0].DNSName); ready != nil && dns != "" {
+			ready(dns)
+		}
 
 		newLoadBalancerAvailableWaiter := elasticloadbalancingv2.NewLoadBalancerAvailableWaiter(elbClient)
 
@@ -1368,6 +1383,12 @@ type ecsServiceDeployOptions struct {
 	// updated; the deploy records its outcome there. Nil: none. Ignored without
 	// previewStack.
 	previewSeed *previewSeedRun
+	// previewLoadBalancerReady says a backend preview's (previewStack) load
+	// balancer step (createWebPreviewLoadBalancer) already ran: the deploy
+	// neither admits the load balancer into the stack group nor sets its target
+	// group's drain again, and finds its groups and load balancer in the
+	// parameters.
+	previewLoadBalancerReady bool
 }
 
 // productionServiceDeploymentConfiguration turns on ECS's deployment circuit
@@ -1928,7 +1949,105 @@ func (d *DeployAwsWebService) Run(parameters map[string]interface{}, logsWriter 
 // settle, running seed (nil: none) after the preview migrate command.
 func deployAwsWebServicePreview(parameters map[string]interface{}, logsWriter io.Writer, seed *previewSeedRun) (map[string]interface{}, error) {
 	return runAwsWebServiceDeploy(parameters, logsWriter, ecsServiceDeployOptions{skipServiceStableWait: true, previewStack: true,
-		noCircuitBreaker: true, previewSeed: seed})
+		noCircuitBreaker: true, previewSeed: seed, previewLoadBalancerReady: true})
+}
+
+// createWebPreviewLoadBalancer is webPreviewSteps.loadBalancer in production:
+// what deployAwsWebService does for a backend preview before its task
+// definition, with the load balancer's and its groups' ids put in parameters
+// so the deploy step's createAlbSecurityGroupIfNeeded and createAlbIfNeeded
+// return them at once. The runner's policy grant was made before
+// (ensureWebPreviewStack).
+func createWebPreviewLoadBalancer(parameters map[string]interface{}, logsWriter io.Writer, ready func(dns string)) (map[string]interface{}, error) {
+	ec2Client, err := cloud_api_clients.GetEC2Client(parameters)
+	if err != nil {
+		return parameters, err
+	}
+	securityGroupId, err := createAlbSecurityGroupIfNeeded(parameters, ec2Client, logsWriter)
+	if err != nil {
+		return parameters, err
+	}
+	jobs.SetParameterValue(parameters, parameters_enums.AlbSecurityGroupId, securityGroupId)
+	if err := allowPreviewStackPortFromLoadBalancer(parameters, ec2Client, securityGroupId); err != nil {
+		return parameters, err
+	}
+	elbClient, err := cloud_api_clients.GetElbClient(parameters)
+	if err != nil {
+		return parameters, err
+	}
+	if ready != nil && webPreviewLoadBalancerNamed(parameters) {
+		// createAlbIfNeeded returns a load balancer on record without reading it.
+		if dns, err := describeLoadBalancerDNS(elbClient, parameters); err == nil {
+			ready(dns)
+		}
+	}
+	loadBalancerArn, targetGroupArn, err := createAlbIfNeededNotifying(parameters, elbClient, securityGroupId, logsWriter, ready)
+	if err != nil {
+		return parameters, err
+	}
+	if err := setPreviewTargetGroupDeregistrationDelay(elbClient, targetGroupArn); err != nil {
+		return parameters, err
+	}
+	jobs.SetParameterValue(parameters, parameters_enums.LoadBalancerArn, loadBalancerArn)
+	jobs.SetParameterValue(parameters, parameters_enums.TargetGroupArn, targetGroupArn)
+	return parameters, nil
+}
+
+// webPreviewLoadBalancerNamed reports whether parameters name the load
+// balancer and its target group, which createAlbIfNeeded then reuses as they are.
+func webPreviewLoadBalancerNamed(parameters map[string]interface{}) bool {
+	loadBalancerArn, _ := jobs.GetParameterValue[string](parameters, parameters_enums.LoadBalancerArn)
+	targetGroupArn, _ := jobs.GetParameterValue[string](parameters, parameters_enums.TargetGroupArn)
+	return loadBalancerArn != "" && targetGroupArn != ""
+}
+
+// awsWebServiceEC2Client and awsWebServiceElbClient are the clients
+// deployAwsWebServiceLoadBalancer uses; tests replace them to deploy nowhere.
+var (
+	awsWebServiceEC2Client = cloud_api_clients.GetEC2Client
+	awsWebServiceElbClient = cloud_api_clients.GetElbClient
+)
+
+// deployAwsWebServiceLoadBalancer is deployAwsWebService's steps before its
+// task definition: the security groups' rules, the load balancer and its
+// target group (created when parameters don't name them), and a preview's
+// target group drain. With opts.previewLoadBalancerReady the load balancer
+// step (createWebPreviewLoadBalancer) already did a preview's, and put the ids
+// in parameters, so this makes no request. It returns the target group's ARN.
+func deployAwsWebServiceLoadBalancer(parameters map[string]interface{}, logsWriter io.Writer, opts ecsServiceDeployOptions) (string, error) {
+	ec2Client, err := awsWebServiceEC2Client(parameters)
+	if err != nil {
+		return "", err
+	}
+	if !opts.previewStack {
+		err = addIngressRuleToDefaultVpcSecurityGroupForPortIfNeeded(parameters, ec2Client)
+		if err != nil {
+			return "", err
+		}
+	}
+	securityGroupId, err := createAlbSecurityGroupIfNeeded(parameters, ec2Client, logsWriter)
+	if err != nil {
+		return "", err
+	}
+	if opts.previewStack && !opts.previewLoadBalancerReady {
+		if err = allowPreviewStackPortFromLoadBalancer(parameters, ec2Client, securityGroupId); err != nil {
+			return "", err
+		}
+	}
+	elbClient, err := awsWebServiceElbClient(parameters)
+	if err != nil {
+		return "", err
+	}
+	_, targetGroupArn, err := createAlbIfNeeded(parameters, elbClient, securityGroupId, logsWriter)
+	if err != nil {
+		return "", err
+	}
+	if opts.previewStack && !opts.previewLoadBalancerReady {
+		if err = setPreviewTargetGroupDeregistrationDelay(elbClient, targetGroupArn); err != nil {
+			return "", err
+		}
+	}
+	return targetGroupArn, nil
 }
 
 // runAwsWebServiceDeploy is deployAwsWebService; tests replace it to see the
@@ -1955,38 +2074,9 @@ func deployAwsWebService(parameters map[string]interface{}, logsWriter io.Writer
 		return parameters, err
 	}
 
-	ec2Client, err := cloud_api_clients.GetEC2Client(parameters)
+	targetGroupArn, err := deployAwsWebServiceLoadBalancer(parameters, logsWriter, opts)
 	if err != nil {
 		return parameters, err
-	}
-	if !opts.previewStack {
-		err = addIngressRuleToDefaultVpcSecurityGroupForPortIfNeeded(parameters, ec2Client)
-		if err != nil {
-			return parameters, err
-		}
-	}
-	var securityGroupId string
-	securityGroupId, err = createAlbSecurityGroupIfNeeded(parameters, ec2Client, logsWriter)
-	if err != nil {
-		return parameters, err
-	}
-	if opts.previewStack {
-		if err = allowPreviewStackPortFromLoadBalancer(parameters, ec2Client, securityGroupId); err != nil {
-			return parameters, err
-		}
-	}
-	elbClient, err := cloud_api_clients.GetElbClient(parameters)
-	if err != nil {
-		return parameters, err
-	}
-	_, targetGroupArn, err := createAlbIfNeeded(parameters, elbClient, securityGroupId, logsWriter)
-	if err != nil {
-		return parameters, err
-	}
-	if opts.previewStack {
-		if err = setPreviewTargetGroupDeregistrationDelay(elbClient, targetGroupArn); err != nil {
-			return parameters, err
-		}
 	}
 	ecsClient, err := cloud_api_clients.GetEcsClient(parameters)
 	if err != nil {

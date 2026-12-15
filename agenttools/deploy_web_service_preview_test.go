@@ -1,9 +1,11 @@
 package agenttools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -646,4 +648,150 @@ func stripLogTail(out string) string {
 	res.LogTail = ""
 	b, _ := json.Marshal(res)
 	return string(b)
+}
+
+// --- the distribution as soon as the load balancer exists ---------------------
+
+// waitForCreates waits until cf has had n CreateDistribution calls.
+func waitForCreates(t *testing.T, cf *fakeWebCloudFront, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cf.mu.Lock()
+		got := len(cf.creates)
+		cf.mu.Unlock()
+		if got >= n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Errorf("CreateDistribution wasn't called %d times while the deploy ran", n)
+}
+
+func TestDeployWebServicePreviewDistributionFromTheLoadBalancer(t *testing.T) {
+	const dns = "alb-x.elb.amazonaws.com"
+	saved := PreviewState{CloudFrontDistributionID: "E123", CloudFrontDistributionArn: "arn:aws:cloudfront::1:distribution/E123", CloudFrontDomainName: "d123.cloudfront.net"}
+	// Saved while the deploy runs: its outcome isn't known, so the save
+	// doesn't mark it successful. A successful deploy saves it again, as a
+	// distribution created after the deploy is.
+	whileRunning := saved
+	whileRunning.KeepStatus = true
+	for _, tc := range []struct {
+		name      string
+		deployDNS string // what the deploy returns
+		deployErr error
+		createErr error
+		wantErr   string
+		wantSaved []PreviewState
+	}{
+		{name: "the deploy succeeds", deployDNS: dns, wantSaved: []PreviewState{whileRunning, saved}},
+		{name: "the deploy returns another DNS name", deployDNS: "alb-y.elb.amazonaws.com", wantSaved: []PreviewState{whileRunning, saved}},
+		{name: "the deploy fails", deployErr: WebPreviewDeployFailed(errors.New("ECS said no")),
+			wantErr: "The backend preview's deploy failed: ECS said no", wantSaved: []PreviewState{whileRunning}},
+		{name: "the deploy and the distribution fail", deployErr: WebPreviewDeployFailed(errors.New("ECS said no")),
+			createErr: errors.New("TooManyDistributions"), wantErr: "The backend preview's deploy failed: ECS said no"},
+		{name: "the distribution fails", deployDNS: dns, createErr: errors.New("TooManyDistributions"),
+			wantErr: "TooManyDistributions"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeWebStore{}
+			cf := &fakeWebCloudFront{err: tc.createErr}
+			deps := webDeps(t, store, cf, func(_ context.Context, in WebServicePreviewDeployInput) (WebServicePreviewDeployOutput, error) {
+				if in.LoadBalancerReady == nil {
+					t.Fatal("a preview with no distribution on record got no LoadBalancerReady")
+				}
+				in.LoadBalancerReady(dns)
+				in.LoadBalancerReady(dns)
+				waitForCreates(t, cf, 1)
+				io.WriteString(in.Logs, "Updated ECS service\n")
+				return WebServicePreviewDeployOutput{LoadBalancerDNS: tc.deployDNS}, tc.deployErr
+			})
+			var logs strings.Builder
+			deps.LogsWriter = &logs
+			deps.Distributions = NewWebPreviewDistributions()
+			builds := newPreviewBuildsPending("deploying", webPreviewDeployingMessage)
+			defer builds.stop()
+			out, err := handleDeployWebServicePreview(context.Background(), deps, builds, json.RawMessage(`{"repository":"1-acme/api"}`))
+			if tc.wantErr == "" && (err != nil || !strings.Contains(out, `"url":"https://d123.cloudfront.net"`)) {
+				t.Errorf("got %q, %v", out, err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error()+out, tc.wantErr)) {
+				t.Errorf("got %q, %v; want %q", out, err, tc.wantErr)
+			}
+			if len(cf.creates) != 1 || aws.ToString(cf.creates[0].DistributionConfig.Origins.Items[0].DomainName) != dns {
+				t.Errorf("created %d distributions; want one, in front of %s", len(cf.creates), dns)
+			}
+			if tc.wantSaved != nil {
+				if !reflect.DeepEqual(store.saved, tc.wantSaved) {
+					t.Errorf("saved %+v; want %+v", store.saved, tc.wantSaved)
+				}
+				if got := deps.Distributions.fill("64f0c0ffee0123456789abcd", PreviewState{}); got.CloudFrontDistributionID != "E123" {
+					t.Errorf("the run doesn't remember the distribution: %+v", got)
+				}
+			}
+			if tc.deployDNS != "" && tc.deployDNS != dns && !strings.Contains(logs.String(), "alb-y.elb.amazonaws.com") {
+				t.Errorf("logs don't name both load balancers: %s", logs.String())
+			}
+			if tc.deployErr != nil && tc.createErr != nil && !strings.Contains(logs.String(), "Couldn't create the backend preview's CloudFront distribution") {
+				t.Errorf("the distribution's failure wasn't logged: %s", logs.String())
+			}
+		})
+	}
+}
+
+// A deploy that never reports its load balancer gets its distribution after the
+// deploy, as before; one with a distribution on record gets no callback.
+func TestDeployWebServicePreviewDistributionWithoutTheCallback(t *testing.T) {
+	for _, existing := range []PreviewState{{}, {CloudFrontDistributionID: "E9", CloudFrontDomainName: "d9.cloudfront.net"}} {
+		store := &fakeWebStore{existing: existing}
+		cf := &fakeWebCloudFront{}
+		deps := webDeps(t, store, cf, func(_ context.Context, in WebServicePreviewDeployInput) (WebServicePreviewDeployOutput, error) {
+			if (in.LoadBalancerReady != nil) != (existing.CloudFrontDistributionID == "") {
+				t.Errorf("existing %+v: LoadBalancerReady set %v", existing, in.LoadBalancerReady != nil)
+			}
+			return WebServicePreviewDeployOutput{LoadBalancerDNS: "alb-x.elb.amazonaws.com"}, nil
+		})
+		builds := newPreviewBuildsPending("deploying", webPreviewDeployingMessage)
+		out, err := handleDeployWebServicePreview(context.Background(), deps, builds, json.RawMessage(`{"repository":"1-acme/api"}`))
+		builds.stop()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantCreates, wantURL := 1, "https://d123.cloudfront.net"
+		if existing.CloudFrontDistributionID != "" {
+			wantCreates, wantURL = 0, "https://d9.cloudfront.net"
+		}
+		if len(cf.creates) != wantCreates || !strings.Contains(out, `"url":"`+wantURL+`"`) {
+			t.Errorf("existing %+v: %d creates, %s", existing, len(cf.creates), out)
+		}
+	}
+}
+
+func TestSerializedWriters(t *testing.T) {
+	var buf bytes.Buffer
+	writers := SerializedWriters(&buf, io.MultiWriter(&buf), nil)
+	if writers[2] != nil {
+		t.Error("a nil writer was wrapped")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(w io.Writer, i int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				io.WriteString(w, fmt.Sprintf("writer %d line %d\n", i, j))
+			}
+		}(writers[i%2], i)
+	}
+	wg.Wait()
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	if len(lines) != 8*200 {
+		t.Fatalf("%d lines; want %d", len(lines), 8*200)
+	}
+	for _, line := range lines {
+		var i, j int
+		if n, err := fmt.Sscanf(line, "writer %d line %d", &i, &j); n != 2 || err != nil {
+			t.Fatalf("a line was split: %q", line)
+		}
+	}
 }

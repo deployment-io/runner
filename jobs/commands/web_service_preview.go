@@ -12,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -228,9 +230,24 @@ type webPreviewSteps struct {
 	// removeStack removes a stack group this deploy created when the deploy
 	// failed (it keeps one something already uses).
 	removeStack func(apiParameters map[string]interface{}, groupID string, logsWriter io.Writer)
-	// database deploys the preview's own database (when it has one) in the stack
-	// group before the API's steps, and returns what the API's parameters point at.
+	// database prepares the preview's own database (when it has one) in the stack
+	// group, with no AWS call: what the API's parameters point at, its keep
+	// check and its deploy, which runs beside the API's build.
 	database func(stackGroupID string, apiParameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput) (webPreviewDatabase, error)
+	// loadBalancer sets up the preview's load balancer before the deploy step,
+	// beside the build: the load balancer's security group, the stack group's
+	// rule admitting it, the load balancer and target group (waiting until it
+	// is available) and the target group's drain. It puts their ids in the
+	// parameters it returns (webPreviewLoadBalancerKeys), and calls ready
+	// (when not nil) with the load balancer's DNS name as soon as it is known,
+	// before the wait. Nil: the deploy step does it all (tests).
+	loadBalancer func(parameters map[string]interface{}, logsWriter io.Writer, ready func(dns string)) (map[string]interface{}, error)
+	// loadBalancerFailed records the preview's deploy as failed with the load
+	// balancer step's error, which the deploy step (deployAwsWebService's
+	// MarkDeploymentDone) would have recorded before the step ran beside the
+	// build. It runs once every branch has ended, since it removes the build
+	// directory. Nil: nothing recorded (tests).
+	loadBalancerFailed func(parameters map[string]interface{}, err error)
 	// buildkitContext makes the build directory readable by rootless BuildKit
 	// (the agentbox user) before a BuildKit build; nil leaves it as it is.
 	buildkitContext func(dir string) error
@@ -248,12 +265,16 @@ type webPreviewSteps struct {
 // productionWebPreviewSteps are production's own commands.
 func productionWebPreviewSteps() webPreviewSteps {
 	return webPreviewSteps{
-		build:       (&BuildDockerImage{}).Run,
-		upload:      newUploadDockerImageToEcr().Run,
-		deploy:      deployAwsWebServicePreview,
-		stack:       ensureWebPreviewStack,
-		removeStack: removeWebPreviewStack,
-		database:    deployWebPreviewDatabase,
+		build:        (&BuildDockerImage{}).Run,
+		upload:       newUploadDockerImageToEcr().Run,
+		deploy:       deployAwsWebServicePreview,
+		stack:        ensureWebPreviewStack,
+		removeStack:  removeWebPreviewStack,
+		database:     prepareWebPreviewDatabase,
+		loadBalancer: createWebPreviewLoadBalancer,
+		loadBalancerFailed: func(parameters map[string]interface{}, err error) {
+			<-MarkDeploymentDone(parameters, err)
+		},
 		// The build directory is the runner's root-owned 0700 copy; rootless
 		// BuildKit reads it as the agentbox user.
 		buildkitContext: chownTreeToAgentbox,
@@ -284,8 +305,9 @@ type webPreviewDeployer struct {
 }
 
 // deploy is DeployWebServicePreviewDeps.Deploy: the parameters map and its checks,
-// the secret files, the preview's own database when it has one, then the image
-// build, its upload and the web-service deploy, and the load balancer's DNS name.
+// the secret files, then the preview's own database when it has one, the image's
+// build and upload and the load balancer at the same time, then the web-service
+// deploy, and the load balancer's DNS name.
 func (d webPreviewDeployer) deploy(ctx context.Context, in agenttools.WebServicePreviewDeployInput) (agenttools.WebServicePreviewDeployOutput, error) {
 	parameters, err := buildWebPreviewParameters(webPreviewParametersInput{
 		OrganizationIDNamespace: d.organizationIDNamespace,
@@ -331,9 +353,10 @@ func (d webPreviewDeployer) deploy(ctx context.Context, in agenttools.WebService
 	return d.deployInStack(ctx, parameters, in)
 }
 
-// deployInStack deploys the preview — its database first when it has one — in the
-// Task's preview stack group, never the VPC's default group. A stack group this
-// call created is removed again when the deploy fails.
+// deployInStack deploys the preview in the Task's preview stack group, never
+// the VPC's default group: its database (when it has one), its image and its
+// load balancer at the same time, then its service. A stack group this call
+// created is removed again when the deploy fails.
 func (d webPreviewDeployer) deployInStack(ctx context.Context, parameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput) (out agenttools.WebServicePreviewDeployOutput, err error) {
 	if ctx.Err() != nil {
 		return out, errors.New("the backend preview's deploy was cancelled")
@@ -345,6 +368,10 @@ func (d webPreviewDeployer) deployInStack(ctx context.Context, parameters map[st
 	if in.Database != nil {
 		port = in.Database.Port
 	}
+	// In production this also grants the runner the web-service deploy policy
+	// (ensureWebPreviewStack), the one grant the load balancer, database and
+	// service steps make: it runs here alone, so their own grant calls, at the
+	// same time, find it made and only read the policy.
 	groupID, created, err := d.steps.stack(d.taskID, parameters, in, port)
 	if err != nil {
 		return out, agenttools.WebPreviewDeployFailed(fmt.Errorf("the preview's security group: %w", err))
@@ -357,45 +384,79 @@ func (d webPreviewDeployer) deployInStack(ctx context.Context, parameters map[st
 		}()
 	}
 	jobs.SetParameterValue(parameters, parameters_enums.TaskSecurityGroupIds, stringsToPrimitiveA([]string{groupID}))
-	stack := webPreviewStackState{groupID: groupID, created: created, databaseKept: true}
+	stack := webPreviewStackState{groupID: groupID, created: created}
 	if in.Database != nil {
-		if stack.databaseKept, err = d.deployDatabase(ctx, groupID, parameters, in); err != nil {
+		db, err := d.prepareDatabase(ctx, groupID, parameters, in)
+		if err != nil {
 			return out, err
+		}
+		if db.release != nil {
+			defer db.release()
+		}
+		kept, err := d.keepDatabase(db, in)
+		if err != nil {
+			return out, err
+		}
+		if !kept {
+			stack.database = &db
 		}
 	}
 	if d.deploys == nil {
-		return d.runSteps(ctx, parameters, in)
+		return d.runSteps(ctx, parameters, in, stack.database)
 	}
 	// Here the environment, build args, preview migrate command and preview
-	// files are final.
+	// files are final, and whether the database was kept is known.
 	return d.deployUnlessUnchanged(ctx, parameters, in, stack)
 }
 
-// deployDatabase deploys the preview's own database and points the API's
-// parameters at it; kept is true when the running database was kept.
-func (d webPreviewDeployer) deployDatabase(ctx context.Context, stackGroupID string, parameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput) (kept bool, err error) {
+// prepareDatabase prepares the preview's own database and points the API's
+// parameters at it, before the build reads them.
+func (d webPreviewDeployer) prepareDatabase(ctx context.Context, stackGroupID string, parameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput) (webPreviewDatabase, error) {
 	if err := ctx.Err(); err != nil {
-		return false, errors.New("the backend preview's deploy was cancelled")
+		return webPreviewDatabase{}, errors.New("the backend preview's deploy was cancelled")
 	}
 	if d.steps.database == nil {
-		return false, errors.New("deployment.io can't deploy preview databases here")
+		return webPreviewDatabase{}, errors.New("deployment.io can't deploy preview databases here")
 	}
 	db, err := d.steps.database(stackGroupID, parameters, in)
 	if err != nil {
-		return false, agenttools.WebPreviewDeployFailed(fmt.Errorf("the preview database: %w", err))
+		return webPreviewDatabase{}, agenttools.WebPreviewDeployFailed(fmt.Errorf("the preview database: %w", err))
 	}
-	return db.kept, setWebPreviewDatabaseParameters(parameters, in, db)
+	if err := setWebPreviewDatabaseParameters(parameters, in, db); err != nil {
+		if db.release != nil {
+			db.release()
+		}
+		return webPreviewDatabase{}, err
+	}
+	return db, nil
 }
 
-// runSteps runs the deploy's commands on parameters, stopping between them once ctx
-// is cancelled (a command itself runs to its end), and reads the load balancer.
-func (d webPreviewDeployer) runSteps(ctx context.Context, parameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput) (agenttools.WebServicePreviewDeployOutput, error) {
-	seed := newWebPreviewSeedRun(in)
-	parameters, err := d.runCommands(ctx, parameters, in, seed)
+// keepDatabase is db's keep check: true when its running database is kept,
+// with its data, instead of deployed.
+func (d webPreviewDeployer) keepDatabase(db webPreviewDatabase, in agenttools.WebServicePreviewDeployInput) (bool, error) {
+	if db.unchanged == nil {
+		return false, nil
+	}
+	kept, err := db.unchanged()
+	if err != nil {
+		return false, agenttools.WebPreviewDeployFailed(fmt.Errorf("the preview database: %w", err))
+	}
+	if kept {
+		logWebPreview(in.Logs, fmt.Sprintf("Preview database: keeping the running %s and its data\n", in.Database.Image))
+	}
+	return kept, nil
+}
+
+// runSteps runs the deploy's commands on parameters, deploying database (nil:
+// none, or kept) beside them, stopping between them once ctx is cancelled (a
+// command itself runs to its end), and reads the load balancer.
+func (d webPreviewDeployer) runSteps(ctx context.Context, parameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput, database *webPreviewDatabase) (agenttools.WebServicePreviewDeployOutput, error) {
+	run := webPreviewRun{database: database, seed: newWebPreviewSeedRun(in)}
+	parameters, err := d.runCommands(ctx, parameters, in, run)
 	if err != nil {
 		return agenttools.WebServicePreviewDeployOutput{}, err
 	}
-	return d.deployedOutput(parameters, seed)
+	return d.deployedOutput(parameters, run.seed)
 }
 
 // newWebPreviewSeedRun is the seed in's API deploy runs (nil: none). Only the
@@ -407,16 +468,132 @@ func newWebPreviewSeedRun(in agenttools.WebServicePreviewDeployInput) *previewSe
 	return &previewSeedRun{seed: *in.Seed}
 }
 
-// runCommands runs the build, the upload and the web-service deploy on
-// parameters, and returns the parameters the last one returned.
-func (d webPreviewDeployer) runCommands(ctx context.Context, parameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput, seed *previewSeedRun) (map[string]interface{}, error) {
-	deploy := func(parameters map[string]interface{}, logsWriter io.Writer) (map[string]interface{}, error) {
-		return d.steps.deploy(parameters, logsWriter, seed)
+// webPreviewLoadBalancerKeys are the parameters the load balancer step sets for
+// the deploy step.
+var webPreviewLoadBalancerKeys = []parameters_enums.Key{
+	parameters_enums.AlbSecurityGroupId,
+	parameters_enums.LoadBalancerArn,
+	parameters_enums.TargetGroupArn,
+}
+
+// webPreviewRun is what a full deploy deploys beside the API's image.
+type webPreviewRun struct {
+	// database is the preview's own database to deploy; nil: none, or kept.
+	database *webPreviewDatabase
+	// seed is the preview seed command the deploy step runs; nil: none.
+	seed *previewSeedRun
+}
+
+// runCommands runs, at the same time, run's database deploy, the build then
+// the upload, and the load balancer step; once all have ended, the web-service
+// deploy on the build's parameters with the load balancer's ids. It returns the
+// parameters the deploy returned.
+func (d webPreviewDeployer) runCommands(ctx context.Context, parameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput, run webPreviewRun) (map[string]interface{}, error) {
+	parameters, err := d.runBranches(ctx, parameters, in, run.database)
+	if err != nil {
+		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.New("the backend preview's deploy was cancelled")
+	}
+	next, err := d.steps.deploy(parameters, in.Logs, run.seed)
+	if err != nil {
+		return nil, agenttools.WebPreviewDeployFailed(err)
+	}
+	if next != nil {
+		parameters = next
+	}
+	return parameters, nil
+}
+
+// runBranches runs the deploy's branches at the same time, each on its own
+// shallow copy of parameters, and waits for all of them: the database's deploy
+// (database; nil: none), the image's build and upload, and the load balancer.
+// When any fails it returns the first failure in that order; else the image's
+// parameters with the load balancer's ids. The branches write to in's logs
+// through writers that serialize each write.
+func (d webPreviewDeployer) runBranches(ctx context.Context, parameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput, database *webPreviewDatabase) (map[string]interface{}, error) {
+	writers := agenttools.SerializedWriters(in.Logs, in.BuildLogs)
+	logs, buildLogs := writers[0], writers[1]
+	var ready func(string)
+	if in.LoadBalancerReady != nil {
+		var once sync.Once
+		ready = func(dns string) { once.Do(func() { in.LoadBalancerReady(dns) }) }
+	}
+	var wg sync.WaitGroup
+	var databaseErr, imageErr, loadBalancerErr error
+	var imageParameters, loadBalancerParameters map[string]interface{}
+	if database != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			databaseErr = d.deployDatabase(ctx, *database, in, logs)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		imageParameters, imageErr = d.buildImage(ctx, maps.Clone(parameters), buildLogs, logs)
+	}()
+	if d.steps.loadBalancer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			loadBalancerParameters, loadBalancerErr = d.createLoadBalancer(ctx, maps.Clone(parameters), logs, ready)
+		}()
+	}
+	wg.Wait()
+	for _, err := range []error{databaseErr, imageErr} {
+		if err != nil {
+			return nil, err
+		}
+	}
+	if loadBalancerErr != nil {
+		if d.steps.loadBalancerFailed != nil {
+			d.steps.loadBalancerFailed(imageParameters, loadBalancerErr)
+		}
+		return nil, loadBalancerErr
+	}
+	return withLoadBalancerKeys(imageParameters, loadBalancerParameters)
+}
+
+// withLoadBalancerKeys is parameters with the load balancer step's
+// webPreviewLoadBalancerKeys from loadBalancer (nil: none ran).
+func withLoadBalancerKeys(parameters, loadBalancer map[string]interface{}) (map[string]interface{}, error) {
+	for _, k := range webPreviewLoadBalancerKeys {
+		key, err := k.Key()
+		if err != nil {
+			return nil, err
+		}
+		if v, ok := loadBalancer[key]; ok {
+			parameters[key] = v
+		}
+	}
+	return parameters, nil
+}
+
+// deployDatabase deploys the preview's own database, waiting until it runs.
+func (d webPreviewDeployer) deployDatabase(ctx context.Context, db webPreviewDatabase, in agenttools.WebServicePreviewDeployInput, logs io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return errors.New("the backend preview's deploy was cancelled")
+	}
+	if db.deploy == nil {
+		return agenttools.WebPreviewDeployFailed(errors.New("the preview database: deployment.io can't deploy preview databases here"))
+	}
+	logWebPreview(logs, fmt.Sprintf("Preview database: deploying %s\n", in.Database.Image))
+	if err := db.deploy(logs); err != nil {
+		return agenttools.WebPreviewDeployFailed(fmt.Errorf("the preview database: %w", err))
+	}
+	return nil
+}
+
+// buildImage builds the preview's image, then uploads it, on parameters, and
+// returns the parameters the upload returned.
+func (d webPreviewDeployer) buildImage(ctx context.Context, parameters map[string]interface{}, buildLogs, logs io.Writer) (map[string]interface{}, error) {
 	for _, step := range []struct {
 		run  webPreviewStep
 		logs io.Writer
-	}{{d.steps.build, in.BuildLogs}, {d.steps.upload, in.Logs}, {deploy, in.Logs}} {
+	}{{d.steps.build, buildLogs}, {d.steps.upload, logs}} {
 		if err := ctx.Err(); err != nil {
 			return nil, errors.New("the backend preview's deploy was cancelled")
 		}
@@ -429,6 +606,21 @@ func (d webPreviewDeployer) runCommands(ctx context.Context, parameters map[stri
 		}
 	}
 	return parameters, nil
+}
+
+// createLoadBalancer runs the load balancer step on parameters.
+func (d webPreviewDeployer) createLoadBalancer(ctx context.Context, parameters map[string]interface{}, logs io.Writer, ready func(string)) (map[string]interface{}, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, errors.New("the backend preview's deploy was cancelled")
+	}
+	next, err := d.steps.loadBalancer(parameters, logs, ready)
+	if err != nil {
+		return nil, agenttools.WebPreviewDeployFailed(err)
+	}
+	if next == nil {
+		next = parameters
+	}
+	return next, nil
 }
 
 // deployedOutput is a deploy's output: its load balancer's DNS name and how
