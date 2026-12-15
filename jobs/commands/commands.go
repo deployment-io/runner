@@ -93,6 +93,8 @@ func Get(p commands_enums.Type) (jobs.Command, error) {
 		return &MaterializeContext{}, nil
 	case commands_enums.DeleteAwsCloudMapNamespaces:
 		return &DeleteAwsCloudMapNamespaces{}, nil
+	case commands_enums.EnsurePreviewCertificate:
+		return &EnsurePreviewCertificate{}, nil
 	}
 	return nil, fmt.Errorf("error getting command for %s", p)
 }
