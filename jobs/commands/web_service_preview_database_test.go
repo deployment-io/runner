@@ -284,7 +284,7 @@ func (f *fakePreviewDatabaseECS) DescribeTaskDefinition(_ context.Context, in *e
 	}}, nil
 }
 
-func TestDeployPreviewDatabaseIfChanged(t *testing.T) {
+func TestPreviewDatabaseKept(t *testing.T) {
 	const image = "public.ecr.aws/docker/library/postgres:16"
 	active := &ecsTypes.Service{Status: aws.String("ACTIVE"), TaskDefinition: aws.String("arn:td:3"),
 		NetworkConfiguration: &ecsTypes.NetworkConfiguration{AwsvpcConfiguration: &ecsTypes.AwsVpcConfiguration{SecurityGroups: []string{"sg-pvsg"}}},
@@ -310,34 +310,22 @@ func TestDeployPreviewDatabaseIfChanged(t *testing.T) {
 		{"describe fails", &fakePreviewDatabaseECS{describeErr: errors.New("ThrottlingException")}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			originalClient, originalDeploy := getPreviewDatabaseECSClient, runPreviewDatabaseDeploy
-			t.Cleanup(func() { getPreviewDatabaseECSClient, runPreviewDatabaseDeploy = originalClient, originalDeploy })
+			originalClient := getPreviewDatabaseECSClient
+			t.Cleanup(func() { getPreviewDatabaseECSClient = originalClient })
 			getPreviewDatabaseECSClient = func(map[string]interface{}) (previewDatabaseECSAPI, error) { return tc.ecs, nil }
-			deployed := 0
-			runPreviewDatabaseDeploy = func(p map[string]interface{}, _ io.Writer, engine string) (map[string]interface{}, error) {
-				deployed++
-				if engine != "postgres" {
-					t.Errorf("deployed engine %q", engine)
-				}
-				return p, nil
-			}
 			p, err := buildPreviewDatabaseParameters(testPreviewDatabaseParametersInput("/tmp/orgns/b"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			var logs bytes.Buffer
-			kept, err := deployPreviewDatabaseIfChanged(p, "postgres", image, "sg-pvsg", &logs)
-			if (err != nil) != tc.wantErr || (deployed == 1) != tc.wantDeploy {
-				t.Errorf("err %v, deployed %d times; want deploy %v", err, deployed, tc.wantDeploy)
+			kept, err := previewDatabaseKept(p, image, "sg-pvsg")
+			if (err != nil) != tc.wantErr {
+				t.Errorf("err %v; want an error %v", err, tc.wantErr)
 			}
 			if wantKept := !tc.wantDeploy && !tc.wantErr; kept != wantKept {
 				t.Errorf("kept = %v; want %v", kept, wantKept)
 			}
 			if tc.ecs.calls[0] != "DescribeServices es-"+testDatabasePreviewID {
 				t.Errorf("calls %v", tc.ecs.calls)
-			}
-			if !tc.wantDeploy && !tc.wantErr && !strings.Contains(logs.String(), "keeping the running "+image) {
-				t.Errorf("logs %q", logs.String())
 			}
 		})
 	}
@@ -395,16 +383,29 @@ func TestSetWebPreviewDatabaseParameters(t *testing.T) {
 	}
 }
 
-// fakeDatabaseStep records the database step in the fake steps' order.
+// databaseStep is the database step: preparing it is recorded in the fake
+// steps' order; its keep check reports f.databaseKept, and its deploy (which
+// runs beside the build, so isn't recorded there) fails with fail.
 func (f *fakeWebPreviewSteps) databaseStep(fail error) func(string, map[string]interface{}, agenttools.WebServicePreviewDeployInput) (webPreviewDatabase, error) {
 	return func(stackGroupID string, _ map[string]interface{}, in agenttools.WebServicePreviewDeployInput) (webPreviewDatabase, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.calls = append(f.calls, "database "+stackGroupID+" "+in.Database.ServiceKey)
-		if fail != nil {
-			return webPreviewDatabase{}, fail
-		}
-		return webPreviewDatabase{host: "pv-db-db01.previews-1b2c", kept: f.databaseKept}, nil
+		return webPreviewDatabase{
+			host: "pv-db-db01.previews-1b2c",
+			unchanged: func() (bool, error) {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return f.databaseKept, nil
+			},
+			deploy: func(io.Writer) error {
+				defer f.startHook("database deploy")()
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				f.databaseDeploys++
+				return fail
+			},
+		}, nil
 	}
 }
 
@@ -432,12 +433,16 @@ func TestWebPreviewDeployWithDatabase(t *testing.T) {
 		t.Errorf("the API's map = %v", p)
 	}
 
-	// The database failing fails the deploy before the API's steps.
+	if fake.databaseDeploys != 1 {
+		t.Errorf("the database was deployed %d times", fake.databaseDeploys)
+	}
+
+	// The database failing fails the deploy before the API's service deploy.
 	fake = &fakeWebPreviewSteps{}
 	steps = fake.steps()
 	steps.database = fake.databaseStep(errors.New("ECS said no"))
 	_, err := testWebPreviewDeployer(org, steps).deploy(context.Background(), in)
-	if err == nil || err.Error() != "The backend preview's deploy failed: the preview database: ECS said no" || len(fake.calls) != 2 {
+	if err == nil || err.Error() != "The backend preview's deploy failed: the preview database: ECS said no" || containsCall(fake.calls, "deploy") {
 		t.Errorf("got %v, steps %v", err, fake.calls)
 	}
 }
@@ -865,11 +870,11 @@ func TestWebPreviewDeployRemovesTheStackGroupItCreated(t *testing.T) {
 		want        []string
 	}{
 		{"created, the database fails", true, errors.New("ECS said no"), "",
-			[]string{stack, database, "removeStack sg-pvsg"}},
+			[]string{stack, database, "build", "upload", "removeStack sg-pvsg"}},
 		{"created, the API's deploy fails", true, nil, "deploy",
 			[]string{stack, database, "build", "upload", "deploy", "removeStack sg-pvsg"}},
 		{"already there, the database fails", false, errors.New("ECS said no"), "",
-			[]string{stack, database}},
+			[]string{stack, database, "build", "upload"}},
 		{"created, the deploy succeeds", true, nil, "",
 			[]string{stack, database, "build", "upload", "deploy", "dns"}},
 	} {

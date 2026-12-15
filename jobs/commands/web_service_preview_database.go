@@ -197,12 +197,18 @@ func previewDatabaseHost(parameters map[string]interface{}, namespaceName string
 	return alias + "." + namespaceName, nil
 }
 
-// webPreviewDatabase is a deployed preview database, as the API preview needs it.
+// webPreviewDatabase is a preview database prepared for its deploy: what the
+// API preview needs of it, and its steps.
 type webPreviewDatabase struct {
 	host string
-	// kept is true when the database already running was kept, with its data,
-	// instead of deployed.
-	kept bool
+	// unchanged is its keep check (reads only): true when the database already
+	// running is kept, with its data, instead of deployed.
+	unchanged func() (bool, error)
+	// deploy deploys it, waiting until it runs.
+	deploy func(logsWriter io.Writer) error
+	// release removes what preparing it made (its build directory) once the
+	// deploy ended; nil: nothing.
+	release func()
 }
 
 // setWebPreviewDatabaseParameters points the API preview's parameters at its
@@ -294,26 +300,34 @@ func previewDatabaseUnchanged(ecsClient previewDatabaseECSAPI, clusterArn, servi
 	return false, nil
 }
 
-// deployWebPreviewDatabase is webPreviewSteps.database in production: the
-// database in the Task's stack group (made by the deployer), deployed unless it
-// already runs the same image, and its DNS name.
-func deployWebPreviewDatabase(stackGroupID string, apiParameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput) (webPreviewDatabase, error) {
+// prepareWebPreviewDatabase is webPreviewSteps.database in production: the
+// database's parameters in the Task's stack group (made by the deployer) and
+// its DNS name, with no AWS call. Its keep check and deploy run on them.
+func prepareWebPreviewDatabase(stackGroupID string, apiParameters map[string]interface{}, in agenttools.WebServicePreviewDeployInput) (webPreviewDatabase, error) {
 	parameters, err := newPreviewDatabaseParameters(apiParameters, in, stackGroupID)
 	if err != nil {
 		return webPreviewDatabase{}, err
 	}
 	buildDir, _ := commandUtils.GetRepositoryDirectoryPath(parameters)
 	// The deploy removes it when it ends; a kept database never deploys.
-	defer os.RemoveAll(buildDir)
-	kept, err := deployPreviewDatabaseIfChanged(parameters, in.Database.Engine, in.Database.Image, stackGroupID, in.Logs)
-	if err != nil {
-		return webPreviewDatabase{}, err
-	}
+	release := func() { os.RemoveAll(buildDir) }
 	host, err := previewDatabaseHost(parameters, in.Settings.NamespaceName)
 	if err != nil {
+		release()
 		return webPreviewDatabase{}, err
 	}
-	return webPreviewDatabase{host: host, kept: kept}, nil
+	database := *in.Database
+	return webPreviewDatabase{
+		host: host,
+		unchanged: func() (bool, error) {
+			return previewDatabaseKept(parameters, database.Image, stackGroupID)
+		},
+		deploy: func(logsWriter io.Writer) error {
+			_, err := runPreviewDatabaseDeploy(parameters, logsWriter, database.Engine)
+			return err
+		},
+		release: release,
+	}, nil
 }
 
 // ensureWebPreviewStack is webPreviewSteps.stack in production: the Task's stack
@@ -384,11 +398,12 @@ func newPreviewDatabaseParameters(apiParameters map[string]interface{}, in agent
 	return parameters, nil
 }
 
-// deployPreviewDatabaseIfChanged deploys the database unless its service already
-// runs image (then its data and schema are kept; the preview migrate command, if
-// set, applies new migrations). A first deploy, or a changed engine or version, deploys a
-// fresh, empty database. kept is true when it kept the running one.
-func deployPreviewDatabaseIfChanged(parameters map[string]interface{}, engine, image, securityGroupID string, logsWriter io.Writer) (kept bool, err error) {
+// previewDatabaseKept reports whether the database's service already runs
+// image (previewDatabaseUnchanged): then its data and schema are kept (the
+// preview migrate command, if set, applies new migrations). Otherwise it is
+// deployed: a first deploy, or a changed engine or version, deploys a fresh,
+// empty database.
+func previewDatabaseKept(parameters map[string]interface{}, image, securityGroupID string) (bool, error) {
 	ecsClient, err := getPreviewDatabaseECSClient(parameters)
 	if err != nil {
 		return false, err
@@ -401,17 +416,7 @@ func deployPreviewDatabaseIfChanged(parameters map[string]interface{}, engine, i
 	if err != nil {
 		return false, err
 	}
-	unchanged, err := previewDatabaseUnchanged(ecsClient, clusterArn, serviceName, image, securityGroupID)
-	if err != nil {
-		return false, err
-	}
-	if unchanged {
-		io.WriteString(logsWriter, fmt.Sprintf("Preview database: keeping the running %s and its data\n", image))
-		return true, nil
-	}
-	io.WriteString(logsWriter, fmt.Sprintf("Preview database: deploying %s\n", image))
-	_, err = runPreviewDatabaseDeploy(parameters, logsWriter, engine)
-	return false, err
+	return previewDatabaseUnchanged(ecsClient, clusterArn, serviceName, image, securityGroupID)
 }
 
 // Swapped by tests so the re-deploy decision runs without AWS.

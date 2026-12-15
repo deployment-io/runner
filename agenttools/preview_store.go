@@ -39,6 +39,11 @@ type PreviewState struct {
 	Hostname          string
 	CertificateDomain string
 
+	// KeepStatus saves the fields above without marking the preview's deploy
+	// successful: set for a save made while the deploy is still running (its
+	// outcome isn't known yet). Never read from EnsurePreview.
+	KeepStatus bool
+
 	// Database (RDS) resources land here as that tool arrives — e.g. RdsDatabaseArn /
 	// RdsEndpoint. Adding a field (not a method) keeps PreviewStore fixed and every
 	// existing deploy tool untouched.

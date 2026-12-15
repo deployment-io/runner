@@ -92,9 +92,9 @@ type webPreviewStackState struct {
 	groupID string
 	// created is true when this call created the stack group.
 	created bool
-	// databaseKept is true when the preview has no database or its running one
-	// was kept, not redeployed.
-	databaseKept bool
+	// database is the preview's own database this deploy deploys; nil when the
+	// preview has none or its running one was kept, not redeployed.
+	database *webPreviewDatabase
 }
 
 // webPreviewFingerprintKeys are the parameters a deploy's fingerprint covers
@@ -242,7 +242,7 @@ func (d webPreviewDeployer) keptWebPreview(parameters map[string]interface{}, in
 		reason = "what it's built from changed since this preview's last deploy in this QA stage"
 	case stack.created || stack.groupID != entry.securityGroupID:
 		reason = "its security group changed"
-	case !stack.databaseKept:
+	case stack.database != nil:
 		reason = "its preview database was redeployed"
 	case d.steps.service == nil:
 		reason = "its running service can't be read here"
@@ -285,7 +285,7 @@ func (d webPreviewDeployer) deployUnlessUnchanged(ctx context.Context, parameter
 	if err != nil {
 		logWebPreview(in.Logs, fmt.Sprintf("Backend preview: deploying it in full: couldn't fingerprint what it's built from: %s\n", err))
 		d.deploys.forget(in.PreviewID)
-		return d.runSteps(ctx, parameters, in)
+		return d.runSteps(ctx, parameters, in, stack.database)
 	}
 	if entry, ok := d.keptWebPreview(parameters, in, stack, fingerprint); ok {
 		out, err := d.runKept(ctx, parameters, in, entry)
@@ -294,11 +294,11 @@ func (d webPreviewDeployer) deployUnlessUnchanged(ctx context.Context, parameter
 		}
 		return out, err
 	}
-	seed := newWebPreviewSeedRun(in)
-	deployed, err := d.runCommands(ctx, parameters, in, seed)
+	run := webPreviewRun{database: stack.database, seed: newWebPreviewSeedRun(in)}
+	deployed, err := d.runCommands(ctx, parameters, in, run)
 	var out agenttools.WebServicePreviewDeployOutput
 	if err == nil {
-		out, err = d.deployedOutput(deployed, seed)
+		out, err = d.deployedOutput(deployed, run.seed)
 	}
 	if err != nil {
 		d.deploys.forget(in.PreviewID)
