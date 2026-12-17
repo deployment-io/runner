@@ -219,7 +219,9 @@ const verifyPreviewRenderedDescription = "Load a preview in a real browser (head
 	"browser, and backend too when that role is listed for more than one of its backends. deployment.io signs in on the " +
 	"app's own sign-in page with the role's test user before the check; you never see the email or password. When url is " +
 	"the site's front page (path /, no query), the check starts on the page the app shows after signing in. Any other url, " +
-	"and any goto step, is a full page load, which can sign the browser out on a preview; move between pages by clicking. " +
+	"and any goto step, is a full page load: the sign-in survives it when the site and its backend are on hosts under one " +
+	"parent domain (*.deploymentpreview.com), and it signs the browser out when they are on separate *.cloudfront.net " +
+	"hosts, which sign_in.signed_out_on_load reports — then start from the front page and move between pages by clicking. " +
 	"The result's sign_in says how the sign-in went."
 
 // verifyRenderedStep is one step, in the contract's shape.
