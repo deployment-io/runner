@@ -21,7 +21,8 @@ import (
 // /work (the agent's cwd; each repo is an <idx>-<name> subdirectory). Unlike
 // runForTask there is no task branch, no PR lookup, and no commit — a session
 // plans against the code, it doesn't modify it. Layout mirrors runForTask so
-// single- and multi-repo sessions are identical.
+// single- and multi-repo sessions are identical. An empty list is allowed: the
+// session starts with an empty base dir and gets repos via mid-session add.
 func (cr *CheckoutRepository) runForSession(parameters map[string]interface{}, logsWriter io.Writer) (map[string]interface{}, error) {
 	orgID, err := jobs.GetParameterValue[string](parameters, parameters_enums.OrganizationIDNamespace)
 	if err != nil {
@@ -39,14 +40,20 @@ func (cr *CheckoutRepository) runForSession(parameters map[string]interface{}, l
 	if err := json.Unmarshal([]byte(repositoriesJSON), &entries); err != nil {
 		return parameters, fmt.Errorf("error unmarshalling repositories: %s", err)
 	}
-	if len(entries) == 0 {
-		return parameters, fmt.Errorf("session has no repositories")
-	}
 	// Start from a clean base so a re-picked-up session Job (crash recovery)
 	// doesn't clone into stale repo dirs. The agentbox IO dirs are created
 	// later by RunAssistantSession (after checkout), so wiping here is safe.
 	baseDir := commandUtils.GetSessionRepositoriesBaseDir(orgID, jobID)
 	_ = os.RemoveAll(baseDir)
+	if len(entries) == 0 {
+		// A session may start with no repository ("[]" or "null"): leave an
+		// empty base dir for /work; the first mid-session add clones into it.
+		if err := os.MkdirAll(baseDir, 0o755); err != nil {
+			return parameters, fmt.Errorf("error creating session dir: %s", err)
+		}
+		io.WriteString(logsWriter, "No repositories to check out: the session starts without one.\n")
+		return parameters, nil
+	}
 	// Cache tokens per installation so multi-repo sessions sharing one GitHub
 	// App installation don't trigger redundant refresh RPCs.
 	tokenCache := map[string]string{}
