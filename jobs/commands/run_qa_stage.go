@@ -61,8 +61,10 @@ const (
 	// review round after it. Checked before the fix round, which is only
 	// started when everything after it fits, and again before the review
 	// round and the final QA round, since the fix run can overrun its own
-	// timeout (vendoring a missing cache).
-	qaStageBudget = 100 * time.Minute
+	// timeout (vendoring a missing cache). The review round runs eight passes
+	// in one reviewer run (reviewRunTimeout), so the budget keeps the same
+	// headroom over fix + review + final QA + backend deploy as before.
+	qaStageBudget = 115 * time.Minute
 	// qaBackendDeployAllowance is what deploying a QA round's backend previews
 	// is allowed out of the stage's budget, before the QA run's own timeout.
 	// Counted only when the gate found backend repositories.

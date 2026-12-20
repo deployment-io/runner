@@ -91,12 +91,15 @@ const (
 	// Time and cost are bounded by reviewRunTimeout and the stage budget. A
 	// cap tight enough to bind on a real review would end it with a max-turns
 	// error and no report, the round would be recorded as failed, and the pull
-	// request would open unreviewed — so this errs high.
-	reviewRunMaxTurns = 80
+	// request would open unreviewed — so this errs high. One review run
+	// carries all eight passes (reviewPasses), each reading the diff for its
+	// own parameter, so the ceiling has room for eight passes' reading.
+	reviewRunMaxTurns = 150
 	// reviewRunTimeout is the wall clock for one review run. Generous enough
-	// for a large diff over a slow model, short enough that a stuck round
-	// does not eat the stage budget.
-	reviewRunTimeout = 20 * time.Minute
+	// for eight passes (reviewPasses) in one reviewer run over a large diff
+	// and a slow model, short enough that a stuck round does not eat the
+	// stage budget.
+	reviewRunTimeout = 35 * time.Minute
 	// mustFixRunTimeout is the wall clock for one fix run. A fix run's TURN
 	// cap is the implement run's own — the Task's MaxTurns, chosen by the
 	// user for this Task's size — inherited through the spawn environment
@@ -109,7 +112,10 @@ const (
 	// fix run together. The loop checks it BEFORE starting a round and exits
 	// through the escape hatch rather than starting one it cannot finish: a
 	// round killed by the budget costs its tokens and produces nothing.
-	reviewStageBudget = 90 * time.Minute
+	// Sized for the longest loop now that each round runs eight passes in
+	// one reviewer run: three review rounds of reviewRunTimeout plus two fix
+	// runs of mustFixRunTimeout is 165 minutes.
+	reviewStageBudget = 180 * time.Minute
 )
 
 // Participation values as the runner sees them — the resolved
@@ -549,7 +555,9 @@ func (s *reviewStage) run() (map[string]interface{}, error) {
 		io.WriteString(s.logsWriter, fmt.Sprintf("Review round %d: reviewing the change against the Task's spec\n", round))
 		s.emitEvent(reviewRoundStartedEvent(round))
 		s.stageFixDiffs(round)
+		started := time.Now()
 		result, reason, err := s.reviewRoundRetryingBusyModel(round)
+		duration := wholeSecondsSince(started)
 		s.clearFixDiffs()
 		if errors.Is(err, types.ErrJobStoppedByUser) {
 			// A user stop is not a failed review. Attribute what the round
@@ -561,10 +569,12 @@ func (s *reviewStage) run() (map[string]interface{}, error) {
 		if reason != "" {
 			io.WriteString(s.logsWriter, fmt.Sprintf("Review round %d did not complete: %s — continuing without it\n", round, reason))
 			s.recordFailedRound(round, reason, result)
+			s.setLastRoundDuration(duration)
 			break
 		}
 		findings := s.classify(result)
 		s.recordRound(round, findings, result)
+		s.setLastRoundDuration(duration)
 		s.finalTreeReviewed = true
 		io.WriteString(s.logsWriter, fmt.Sprintf("Review round %d completed: %d finding(s), %d agent turn(s) reported (cap: %s model responses)\n", round, len(findings), result.Turns, s.lastTurnCap))
 		s.emitEvent(reviewRoundFinishedEvent(round, findings, reviewEarlierKeys(s.rounds[:len(s.rounds)-1]), result))
@@ -1092,6 +1102,21 @@ func (s *reviewStage) recordRound(round int, findings []reviewFindingOutput, res
 		// Carried, never classified: a deploy requirement is not a finding.
 		DeployRequirements: deployRequirementsOf(result),
 	})
+}
+
+// setLastRoundDuration records how long the round just recorded took, from
+// just before its container was spawned to when its result was read. Only a
+// round whose container was spawned has one; the failures recorded before any
+// spawn (no baseline, no reviewer) leave it out.
+func (s *reviewStage) setLastRoundDuration(seconds int) {
+	if len(s.rounds) > 0 {
+		s.rounds[len(s.rounds)-1].DurationSeconds = seconds
+	}
+}
+
+// wholeSecondsSince is the whole seconds elapsed since started.
+func wholeSecondsSince(started time.Time) int {
+	return int(time.Since(started) / time.Second)
 }
 
 // recordFailedRound records a round that produced no usable report. Coverage

@@ -65,7 +65,7 @@ func fixtureRows(t *testing.T) []deployServiceRow {
 
 func TestReviewPassesIncludeDeploy(t *testing.T) {
 	env := applyReviewEnv(nil, reviewEnvInputs{passes: reviewPasses})
-	if got := envMap(env)["REVIEW_PASSES"]; got != "security,correctness,spec,deploy" {
+	if got := envMap(env)["REVIEW_PASSES"]; got != "security,correctness,spec,deploy,reliability,testing,performance,maintainability" {
 		t.Errorf("REVIEW_PASSES = %q, want the deploy pass included", got)
 	}
 }
