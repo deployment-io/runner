@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/deployment-io/deployment-runner-kit/enums/parameters_enums"
 	"github.com/deployment-io/deployment-runner-kit/jobs"
@@ -145,7 +146,9 @@ func (s *qaStage) reviewFix() error {
 	io.WriteString(s.logsWriter, fmt.Sprintf("Review round %d: reviewing the fix QA sent back\n", round))
 	rs.emitEvent(reviewRoundStartedEvent(round))
 	rs.stageFixDiffs(round)
+	started := time.Now()
 	result, reason, err := rs.reviewRoundRetryingBusyModel(round)
+	duration := wholeSecondsSince(started)
 	rs.clearFixDiffs()
 	rs.accumulateReviewRun(round, result)
 	if errors.Is(err, types.ErrJobStoppedByUser) {
@@ -157,10 +160,12 @@ func (s *qaStage) reviewFix() error {
 		// findings the review left open were fixed.
 		open := rs.openSentBack
 		rs.recordFailedRound(round, reason, result)
+		rs.setLastRoundDuration(duration)
 		rs.openSentBack = open
 	} else {
 		findings := rs.classify(result)
 		rs.recordRound(round, findings, result)
+		rs.setLastRoundDuration(duration)
 		rs.finalTreeReviewed = true
 		rs.rememberOpenSentBack(sentBackOnly(findings))
 		io.WriteString(s.logsWriter, fmt.Sprintf("Review round %d completed: %d finding(s), %d agent turn(s) reported (cap: %s model responses)\n", round, len(findings), result.Turns, rs.lastTurnCap))

@@ -258,11 +258,11 @@ func TestReviewSpawnEnvCarriesNeitherStepPromptNorPreviousStepsSummary(t *testin
 	}
 	for key, want := range map[string]string{
 		"AGENT_MODE":          "review",
-		"REVIEW_PASSES":       "security,correctness,spec,deploy",
+		"REVIEW_PASSES":       "security,correctness,spec,deploy,reliability,testing,performance,maintainability",
 		"REVIEW_BASE_COMMITS": `{"0-acme-api":"abc123"}`,
 		"REVIEW_ROUND":        "1",
 		"REVIEW_SPEC":         `{"title":"Add login"}`,
-		"MAX_TURNS":           "80",
+		"MAX_TURNS":           "150",
 		// The credentials and agent selection are the implement run's: the
 		// Review stage runs on the Task's own agent and model.
 		"ANTHROPIC_API_KEY": "sk-ant-test",

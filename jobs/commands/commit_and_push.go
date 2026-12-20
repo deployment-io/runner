@@ -652,9 +652,14 @@ type reviewRoundOutput struct {
 	// with the cap, and a round that exceeds the cap's number here has not
 	// exceeded the cap. A round the cap did stop fails with the harness's
 	// max-turns error instead.
-	Turns     int    `json:"turns,omitempty"`
-	Completed bool   `json:"completed"`
-	Error     string `json:"error,omitempty"`
+	Turns int `json:"turns,omitempty"`
+	// DurationSeconds is the round's wall clock in whole seconds, from just
+	// before its review container was spawned to when its result was read —
+	// busy-model retries included. Absent on a round recorded before any
+	// container was spawned (no baseline, no reviewer).
+	DurationSeconds int    `json:"duration_seconds,omitempty"`
+	Completed       bool   `json:"completed"`
+	Error           string `json:"error,omitempty"`
 	// DeployRequirements is the round's review_result.deploy_requirements as
 	// agentbox reported it. Not findings: never sent back, never held, never
 	// counted, never posted inline.

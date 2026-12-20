@@ -507,9 +507,9 @@ func parameterKeyString(k parameters_enums.Key) string {
 //
 // security and correctness are the two parameters the platform default policy
 // sends back and holds on. spec ("spec conformance": does the change do what
-// the Task's spec asks) has no default threshold, so its findings are notes on
-// the pull request until an org sets one: a person reads them, nothing is sent
-// back. agentbox runs it on documentation- and lockfile-only changes too, and
+// the Task's spec asks) has a default threshold like every other parameter —
+// kit defaults all eight — under which its findings are fixed from Low and the
+// pull request holds at Medium. agentbox runs it on documentation- and lockfile-only changes too, and
 // skips it when the Task has no spec. An agentbox image older than 1.9.25 does
 // not know the pass and ignores the name, so the order of release is safe.
 //
@@ -520,7 +520,12 @@ func parameterKeyString(k parameters_enums.Key) string {
 // deploy requirement, which the pull request lists under "Before deploying"
 // and which is never a finding. An agentbox image without the pass drops the
 // name with a warning (parseReviewPasses), so this can ship first.
-const reviewPasses = "security,correctness,spec,deploy"
+//
+// reliability, testing, performance and maintainability are the four passes
+// agentbox added after 1.9.53. An older image drops these names with a warning
+// (parseReviewPasses) and reports the parameters "not checked", so the order
+// of release is safe. agentbox runs the passes in the order listed here.
+const reviewPasses = "security,correctness,spec,deploy,reliability,testing,performance,maintainability"
 
 type reviewEnvInputs struct {
 	spec        string
