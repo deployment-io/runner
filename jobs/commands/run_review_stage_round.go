@@ -323,7 +323,13 @@ func (s *reviewStage) verifyResultEnvValue() string {
 		PreExisting:   vr.PreExisting,
 	}
 	for _, step := range vr.Steps {
-		out.Steps = append(out.Steps, reviewVerifyStep{Repo: step.Repo, Command: step.Command, Passed: step.Passed})
+		out.Steps = append(out.Steps, reviewVerifyStep{
+			Repo:          step.Repo,
+			Command:       step.Command,
+			Passed:        step.Passed,
+			RecheckRan:    step.RecheckRan,
+			RecheckPassed: step.RecheckPassed,
+		})
 	}
 	encoded, err := json.Marshal(out)
 	if err != nil {
@@ -355,6 +361,9 @@ type reviewVerifyStep struct {
 	Repo    string `json:"repo,omitempty"`
 	Command string `json:"command,omitempty"`
 	Passed  bool   `json:"passed"`
+	// The recheck's outcome, without its tail.
+	RecheckRan    bool `json:"recheck_ran,omitempty"`
+	RecheckPassed bool `json:"recheck_passed,omitempty"`
 }
 
 // reviewOpenFinding is one open sent-back finding as REVIEW_OPEN_FINDINGS

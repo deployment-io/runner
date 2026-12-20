@@ -873,6 +873,11 @@ func (rs *RunAgentStep) spawnAgentboxAndWait(spec agentboxSpawnSpec, logsWriter 
 	if err := clearAgentboxOutputArtifacts(spec.workDirHost); err != nil {
 		return agentResult{}, fmt.Errorf("error clearing the previous run's agentbox output: %w", err)
 	}
+	// The cap is computed ONCE, here, and both RUN_DEADLINE and the wait below
+	// use it, so what the container is told and what the runner enforces
+	// cannot drift. Taken before the container is created, the deadline is
+	// never later than the wait's real end.
+	spec, waitTimeout := withRunDeadline(spec, time.Now())
 	containerID, err := createAgentboxContainer(dockerCtx, cli, spec)
 	if err != nil {
 		return agentResult{}, err
@@ -916,10 +921,6 @@ func (rs *RunAgentStep) spawnAgentboxAndWait(spec agentboxSpawnSpec, logsWriter 
 	if rs.progressSink != nil {
 		go pollProgressFile(spec.workDirHost, rs.progressSink, stopProgressPoll)
 	}
-	waitTimeout := defaultWallClockTimeout
-	if spec.waitTimeout > 0 && spec.waitTimeout < waitTimeout {
-		waitTimeout = spec.waitTimeout
-	}
 	waitCtx, cancelWait := context.WithTimeout(dockerCtx, waitTimeout)
 	defer cancelWait()
 	_, waitErr := waitForContainerExit(waitCtx, cli, containerID, rs.stopSignal, waitTimeout, logsWriter)
@@ -941,6 +942,34 @@ func (rs *RunAgentStep) spawnAgentboxAndWait(spec agentboxSpawnSpec, logsWriter 
 		runLog.result(&result)
 	}
 	return result, err
+}
+
+// runDeadlineEnvVar names the Unix time, in whole seconds, at which the runner
+// stops waiting for an agentbox container. agentbox reruns the implementer's
+// passing verify commands on the final code only when it knows this, so the
+// recheck never runs past the runner's wait.
+const runDeadlineEnvVar = "RUN_DEADLINE"
+
+// agentboxWaitCap is how long the runner waits for an agent container:
+// spec.waitTimeout when it is set and shorter than defaultWallClockTimeout,
+// defaultWallClockTimeout otherwise.
+func agentboxWaitCap(spec agentboxSpawnSpec) time.Duration {
+	if spec.waitTimeout > 0 && spec.waitTimeout < defaultWallClockTimeout {
+		return spec.waitTimeout
+	}
+	return defaultWallClockTimeout
+}
+
+// withRunDeadline returns spec with RUN_DEADLINE set to now plus the wait cap,
+// and that cap. Any RUN_DEADLINE already in the environment is REPLACED: review
+// rounds and fix runs build theirs from an earlier run's, and a spawn must
+// never carry an earlier spawn's deadline. The caller's env slice is not
+// modified.
+func withRunDeadline(spec agentboxSpawnSpec, now time.Time) (agentboxSpawnSpec, time.Duration) {
+	waitCap := agentboxWaitCap(spec)
+	deadline := now.Add(waitCap).Unix()
+	spec.env = append(withoutEnv(spec.env, runDeadlineEnvVar), runDeadlineEnvVar+"="+strconv.FormatInt(deadline, 10))
+	return spec, waitCap
 }
 
 // createAgentboxContainer wires the container config and host config.
@@ -1438,6 +1467,14 @@ type verifyStep struct {
 	BaselineRan        bool   `json:"baseline_ran,omitempty"`
 	BaselinePassed     bool   `json:"baseline_passed,omitempty"`
 	BaselineStderrTail string `json:"baseline_stderr_tail,omitempty"`
+
+	// The recheck is agentbox rerunning a passing verify command on the final
+	// code after the implementer finishes, when it knows its RUN_DEADLINE.
+	// Informational only: decideVerifyGate does not read it. An older image
+	// sends none of these.
+	RecheckRan    bool   `json:"recheck_ran,omitempty"`
+	RecheckPassed bool   `json:"recheck_passed,omitempty"`
+	RecheckTail   string `json:"recheck_tail,omitempty"`
 }
 
 // tokenUsage mirrors agentbox's /result.json token_usage object. Agentbox
