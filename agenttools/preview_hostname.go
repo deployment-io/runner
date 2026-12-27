@@ -187,7 +187,11 @@ func (h *PreviewHostnames) IssuedCertificate(ctx context.Context, domain string)
 	if cert.recheckErr != nil {
 		h.logf("Preview hostnames: could not describe the certificate for %s again while waiting for its DNS validation record (%s)\n", domain, cert.recheckErr)
 	}
-	h.reportValidation(domain, cert.validation)
+	// Only a PENDING_VALIDATION certificate has a record to wait for: one that
+	// FAILED or timed out never shows it.
+	if cert.status == acmTypes.CertificateStatusPendingValidation {
+		h.reportValidation(domain, cert.validation)
+	}
 	h.logf("Preview hostnames: the certificate for %s isn't issued yet (%s); previews keep their cloudfront.net URLs\n", domain, previewCertificateStatusText(cert.status))
 	return ""
 }

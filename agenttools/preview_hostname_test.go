@@ -1165,6 +1165,28 @@ func TestIssuedCertificateNoRecordWithoutWait(t *testing.T) {
 	}
 }
 
+func TestIssuedCertificateNotPendingLogsNoRecordWait(t *testing.T) {
+	for _, status := range []acmTypes.CertificateStatus{acmTypes.CertificateStatusFailed, acmTypes.CertificateStatusValidationTimedOut, ""} {
+		t.Run(previewCertificateStatusText(status), func(t *testing.T) {
+			f := &fakeHostnames{requestArn: "arn:dead", details: map[string]*acmTypes.CertificateDetail{"arn:dead": {Status: status}}}
+			var logs strings.Builder
+			h := f.hostnames(&logs)
+			h.GrantACM = nil
+			h.ValidationRecordWait = time.Hour
+			if arn := h.IssuedCertificate(context.Background(), testCertDomain); arn != "" {
+				t.Errorf("arn = %q", arn)
+			}
+			want := "Preview hostnames: the certificate for " + testCertDomain + " isn't issued yet (" + previewCertificateStatusText(status) + "); previews keep their cloudfront.net URLs\n"
+			if out := logs.String(); out != want {
+				t.Errorf("logs = %q, want only %q", out, want)
+			}
+			if f.describes != 1 || len(f.certReports) != 0 {
+				t.Errorf("describes = %d, reports = %v; want 1 and none", f.describes, f.certReports)
+			}
+		})
+	}
+}
+
 func TestDeleteDeadCertificates(t *testing.T) {
 	timedOut, failed := acmTypes.CertificateStatusValidationTimedOut, acmTypes.CertificateStatusFailed
 	f := &fakeHostnames{
