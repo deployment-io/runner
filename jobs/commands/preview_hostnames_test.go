@@ -56,6 +56,10 @@ func (a fakePreviewACM) DescribeCertificate(context.Context, *acm.DescribeCertif
 	return &acm.DescribeCertificateOutput{Certificate: &acmTypes.CertificateDetail{Status: status}}, nil
 }
 
+func (a fakePreviewACM) DeleteCertificate(context.Context, *acm.DeleteCertificateInput, ...func(*acm.Options)) (*acm.DeleteCertificateOutput, error) {
+	return nil, errors.New("not expected")
+}
+
 // fakeHostnameServer is deployment-server's hostname report, the IAM grant,
 // ACM and the probe, recording the calls.
 type fakeHostnameServer struct {
@@ -374,6 +378,10 @@ func (pendingWithRecordACM) DescribeCertificate(context.Context, *acm.DescribeCe
 	return &acm.DescribeCertificateOutput{Certificate: &acmTypes.CertificateDetail{Status: acmTypes.CertificateStatusPendingValidation,
 		DomainValidationOptions: []acmTypes.DomainValidation{{ResourceRecord: &acmTypes.ResourceRecord{
 			Name: aws.String("_a1.x7f2q9.deploymentpreview.com."), Value: aws.String("_b2.acm-validations.aws.")}}}}}, nil
+}
+
+func (pendingWithRecordACM) DeleteCertificate(context.Context, *acm.DeleteCertificateInput, ...func(*acm.Options)) (*acm.DeleteCertificateOutput, error) {
+	return nil, errors.New("not expected")
 }
 
 // On the QA path before stacks, each backend is a single preview served at its
