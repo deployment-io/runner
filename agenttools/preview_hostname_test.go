@@ -42,6 +42,14 @@ type fakeHostnames struct {
 	details    map[string]*acmTypes.CertificateDetail
 	requestArn string
 	requested  []*acm.RequestCertificateInput
+	// noRecord hides the validation record of the first noRecord describes;
+	// describes counts them. listErr fails ListCertificates; listed is the
+	// statuses each list asked for. deleteErr fails DeleteCertificate by ARN.
+	noRecord  int
+	describes int
+	listErr   error
+	listed    [][]acmTypes.CertificateStatus
+	deleteErr map[string]error
 
 	certReports [][3]string
 	// written and reportErr are ReportHostname's answer; hostReports its
@@ -71,6 +79,12 @@ func (f *fakeHostnames) callList() []string {
 
 func (f *fakeHostnames) ListCertificates(_ context.Context, in *acm.ListCertificatesInput, _ ...func(*acm.Options)) (*acm.ListCertificatesOutput, error) {
 	f.record("list")
+	f.mu.Lock()
+	f.listed = append(f.listed, in.CertificateStatuses)
+	f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	page := 0
 	if in.NextToken != nil {
 		fmt.Sscan(aws.ToString(in.NextToken), &page)
@@ -93,7 +107,30 @@ func (f *fakeHostnames) RequestCertificate(_ context.Context, in *acm.RequestCer
 
 func (f *fakeHostnames) DescribeCertificate(_ context.Context, in *acm.DescribeCertificateInput, _ ...func(*acm.Options)) (*acm.DescribeCertificateOutput, error) {
 	f.record("describe")
-	return &acm.DescribeCertificateOutput{Certificate: f.details[aws.ToString(in.CertificateArn)]}, nil
+	f.mu.Lock()
+	f.describes++
+	hide := f.describes <= f.noRecord
+	f.mu.Unlock()
+	d := f.details[aws.ToString(in.CertificateArn)]
+	if hide && d != nil {
+		copied := *d
+		copied.DomainValidationOptions = nil
+		for _, o := range d.DomainValidationOptions {
+			o.ResourceRecord = nil
+			copied.DomainValidationOptions = append(copied.DomainValidationOptions, o)
+		}
+		d = &copied
+	}
+	return &acm.DescribeCertificateOutput{Certificate: d}, nil
+}
+
+func (f *fakeHostnames) DeleteCertificate(_ context.Context, in *acm.DeleteCertificateInput, _ ...func(*acm.Options)) (*acm.DeleteCertificateOutput, error) {
+	arn := aws.ToString(in.CertificateArn)
+	f.record("delete " + arn)
+	if err := f.deleteErr[arn]; err != nil {
+		return nil, err
+	}
+	return &acm.DeleteCertificateOutput{}, nil
 }
 
 func (f *fakeHostnames) hostnames(logs io.Writer) *PreviewHostnames {
@@ -1022,4 +1059,226 @@ func TestPreviewHostnameWait(t *testing.T) {
 			t.Errorf("probes = %d, log = %q", f.probes, logs.String())
 		}
 	})
+}
+
+const (
+	testRecordName  = "_3f1a.x7f2q9.deploymentpreview.com."
+	testRecordValue = "_9b2c.acm-validations.aws."
+)
+
+// pendingFakes are fakes with no certificate for testCertDomain, so one is
+// requested; its describe hides the validation record noRecord times.
+func pendingFakes(noRecord int) *fakeHostnames {
+	return &fakeHostnames{requestArn: "arn:new", noRecord: noRecord,
+		details: map[string]*acmTypes.CertificateDetail{"arn:new": pendingDetail(true)}}
+}
+
+func shortenRecordPoll(t *testing.T, interval time.Duration) {
+	t.Helper()
+	saved := PreviewValidationRecordPollInterval
+	t.Cleanup(func() { PreviewValidationRecordPollInterval = saved })
+	PreviewValidationRecordPollInterval = interval
+}
+
+func noRecordLine(domain string) string {
+	return "Preview hostnames: ACM hasn't shown the DNS validation record of the certificate for " + domain + " yet, so it wasn't reported; it is reported the next time the certificate is checked\n"
+}
+
+func TestIssuedCertificateWaitStopsOnCancel(t *testing.T) {
+	shortenRecordPoll(t, 20*time.Millisecond)
+	f := pendingFakes(1 << 30)
+	var logs strings.Builder
+	h := f.hostnames(&logs)
+	h.ValidationRecordWait = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	started := time.Now()
+	if arn := h.IssuedCertificate(ctx, testCertDomain); arn != "" {
+		t.Errorf("arn = %q", arn)
+	}
+	if took := time.Since(started); took > 2*time.Second {
+		t.Errorf("took %v after the cancel, want it prompt", took)
+	}
+	if len(f.certReports) != 0 {
+		t.Errorf("reports = %v, want none", f.certReports)
+	}
+}
+
+func TestIssuedCertificateReportOutcomes(t *testing.T) {
+	cases := []struct {
+		name     string
+		written  bool
+		err      error
+		wantLine string
+		nilRep   bool
+	}{
+		{"written", true, nil, "Preview hostnames: deployment-server wrote the DNS validation record of the certificate for " + testCertDomain + "\n", false},
+		{"not written", false, nil, "Preview hostnames: deployment-server didn't write the validation record of the certificate for " + testCertDomain + "\n", false},
+		{"error", false, errors.New("unavailable"), "Preview hostnames: could not report the validation record of the certificate for " + testCertDomain + " (unavailable)\n", false},
+		{"no reporter", false, nil, "", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := pendingFakes(0)
+			var logs strings.Builder
+			h := f.hostnames(&logs)
+			h.GrantACM = nil
+			h.ReportCertificate = func(domain, name, value string) (bool, error) {
+				if name != testRecordName || value != testRecordValue {
+					t.Errorf("reported %q %q", name, value)
+				}
+				return c.written, c.err
+			}
+			if c.nilRep {
+				h.ReportCertificate = nil
+			}
+			h.IssuedCertificate(context.Background(), testCertDomain)
+			out := logs.String()
+			pending := "isn't issued yet (PENDING_VALIDATION)"
+			if c.wantLine != "" {
+				i := strings.Index(out, c.wantLine)
+				if i < 0 || i > strings.Index(out, pending) {
+					t.Errorf("logs = %q, want %q before the pending line", out, c.wantLine)
+				}
+			} else if strings.Count(out, "\n") != 1 || !strings.Contains(out, pending) {
+				t.Errorf("logs = %q, want only the pending line", out)
+			}
+			if strings.Contains(out, "acm-validations") || strings.Contains(out, testRecordName) {
+				t.Errorf("the log carries the validation record: %s", out)
+			}
+		})
+	}
+}
+
+func TestIssuedCertificateNoRecordWithoutWait(t *testing.T) {
+	shortenRecordPoll(t, time.Hour)
+	f := pendingFakes(1 << 30)
+	var logs strings.Builder
+	h := f.hostnames(&logs)
+	h.GrantACM = nil
+	h.IssuedCertificate(context.Background(), testCertDomain)
+	if f.describes != 1 || len(f.certReports) != 0 {
+		t.Errorf("describes = %d, reports = %v; want 1 and none", f.describes, f.certReports)
+	}
+	if out := logs.String(); !strings.HasPrefix(out, noRecordLine(testCertDomain)) {
+		t.Errorf("logs = %q, want them to start with %q", out, noRecordLine(testCertDomain))
+	}
+}
+
+func TestIssuedCertificateNotPendingLogsNoRecordWait(t *testing.T) {
+	for _, status := range []acmTypes.CertificateStatus{acmTypes.CertificateStatusFailed, acmTypes.CertificateStatusValidationTimedOut, ""} {
+		t.Run(previewCertificateStatusText(status), func(t *testing.T) {
+			f := &fakeHostnames{requestArn: "arn:dead", details: map[string]*acmTypes.CertificateDetail{"arn:dead": {Status: status}}}
+			var logs strings.Builder
+			h := f.hostnames(&logs)
+			h.GrantACM = nil
+			h.ValidationRecordWait = time.Hour
+			if arn := h.IssuedCertificate(context.Background(), testCertDomain); arn != "" {
+				t.Errorf("arn = %q", arn)
+			}
+			want := "Preview hostnames: the certificate for " + testCertDomain + " isn't issued yet (" + previewCertificateStatusText(status) + "); previews keep their cloudfront.net URLs\n"
+			if out := logs.String(); out != want {
+				t.Errorf("logs = %q, want only %q", out, want)
+			}
+			if f.describes != 1 || len(f.certReports) != 0 {
+				t.Errorf("describes = %d, reports = %v; want 1 and none", f.describes, f.certReports)
+			}
+		})
+	}
+}
+
+func TestDeleteDeadCertificates(t *testing.T) {
+	timedOut, failed := acmTypes.CertificateStatusValidationTimedOut, acmTypes.CertificateStatusFailed
+	f := &fakeHostnames{
+		pages: [][]acmTypes.CertificateSummary{
+			{
+				summary("arn:timedout", testCertDomain, timedOut),
+				summary("arn:keep", testCertDomain, timedOut),
+				summary("arn:other", "*.other.deploymentpreview.com", timedOut),
+				summary("arn:bare", "x7f2q9.deploymentpreview.com", failed),
+			},
+			{
+				summary("arn:failed", testCertDomain, failed),
+				summary("arn:inuse", testCertDomain, failed),
+				summary("arn:nowissued", testCertDomain, timedOut),
+				summary("arn:broken", testCertDomain, failed),
+				summary("arn:after", testCertDomain, failed),
+			},
+		},
+		details: map[string]*acmTypes.CertificateDetail{
+			"arn:timedout":  {Status: timedOut},
+			"arn:keep":      {Status: timedOut},
+			"arn:other":     {Status: timedOut},
+			"arn:bare":      {Status: failed},
+			"arn:failed":    {Status: failed},
+			"arn:inuse":     {Status: failed, InUseBy: []string{"arn:aws:cloudfront::1:distribution/E1"}},
+			"arn:nowissued": {Status: acmTypes.CertificateStatusIssued},
+			"arn:broken":    {Status: failed},
+			"arn:after":     {Status: failed},
+		},
+		deleteErr: map[string]error{"arn:broken": errors.New("access denied")},
+	}
+	var logs strings.Builder
+	f.hostnames(&logs).DeleteDeadCertificates(context.Background(), testCertDomain, "arn:keep")
+
+	var tried []string
+	for _, c := range f.callList() {
+		if strings.HasPrefix(c, "delete ") {
+			tried = append(tried, strings.TrimPrefix(c, "delete "))
+		}
+	}
+	if want := []string{"arn:timedout", "arn:failed", "arn:broken", "arn:after"}; !reflect.DeepEqual(tried, want) {
+		t.Errorf("tried deleting %v, want %v", tried, want)
+	}
+	wantStatuses := []acmTypes.CertificateStatus{timedOut, failed}
+	if len(f.listed) != 2 || !reflect.DeepEqual(f.listed[0], wantStatuses) || !reflect.DeepEqual(f.listed[1], wantStatuses) {
+		t.Errorf("listed statuses = %v, want %v on both pages", f.listed, wantStatuses)
+	}
+	out := logs.String()
+	for _, line := range []string{
+		"Preview certificate for " + testCertDomain + ": deleted the earlier certificate arn:timedout (VALIDATION_TIMED_OUT)\n",
+		"Preview certificate for " + testCertDomain + ": deleted the earlier certificate arn:failed (FAILED)\n",
+		"Preview certificate for " + testCertDomain + ": could not delete the earlier certificate arn:broken (access denied)\n",
+		"Preview certificate for " + testCertDomain + ": deleted the earlier certificate arn:after (FAILED)\n",
+	} {
+		if !strings.Contains(out, line) {
+			t.Errorf("logs = %q, want %q", out, line)
+		}
+	}
+	if strings.Count(out, "\n") != 4 {
+		t.Errorf("logs = %q, want 4 lines", out)
+	}
+}
+
+func TestDeleteDeadCertificatesAtMostTen(t *testing.T) {
+	f := &fakeHostnames{details: map[string]*acmTypes.CertificateDetail{}}
+	var page []acmTypes.CertificateSummary
+	for i := 0; i < 13; i++ {
+		arn := fmt.Sprintf("arn:dead%d", i)
+		page = append(page, summary(arn, testCertDomain, acmTypes.CertificateStatusFailed))
+		f.details[arn] = &acmTypes.CertificateDetail{Status: acmTypes.CertificateStatusFailed}
+	}
+	f.pages = [][]acmTypes.CertificateSummary{page}
+	f.hostnames(nil).DeleteDeadCertificates(context.Background(), testCertDomain, "arn:keep")
+	deletes := 0
+	for _, c := range f.callList() {
+		if strings.HasPrefix(c, "delete ") {
+			deletes++
+		}
+	}
+	if deletes != maxPreviewCertificateDeletes || maxPreviewCertificateDeletes != 10 {
+		t.Errorf("deleted %d, want 10", deletes)
+	}
+}
+
+func TestDeleteDeadCertificatesListFails(t *testing.T) {
+	f := &fakeHostnames{listErr: errors.New("throttled")}
+	var logs strings.Builder
+	f.hostnames(&logs).DeleteDeadCertificates(context.Background(), testCertDomain, "arn:keep")
+	if want := "Preview certificate for " + testCertDomain + ": could not list earlier certificates (throttled)\n"; logs.String() != want {
+		t.Errorf("logs = %q, want %q", logs.String(), want)
+	}
+	if want := []string{"list"}; !reflect.DeepEqual(f.callList(), want) {
+		t.Errorf("ACM calls = %v, want %v", f.callList(), want)
+	}
 }

@@ -66,7 +66,17 @@ type PreviewACM interface {
 	ListCertificates(ctx context.Context, params *acm.ListCertificatesInput, optFns ...func(*acm.Options)) (*acm.ListCertificatesOutput, error)
 	RequestCertificate(ctx context.Context, params *acm.RequestCertificateInput, optFns ...func(*acm.Options)) (*acm.RequestCertificateOutput, error)
 	DescribeCertificate(ctx context.Context, params *acm.DescribeCertificateInput, optFns ...func(*acm.Options)) (*acm.DescribeCertificateOutput, error)
+	DeleteCertificate(ctx context.Context, params *acm.DeleteCertificateInput, optFns ...func(*acm.Options)) (*acm.DeleteCertificateOutput, error)
 }
+
+// PreviewValidationRecordPollInterval is how often a PENDING_VALIDATION
+// certificate is described again while IssuedCertificate waits for ACM to
+// show its validation record. A var so tests can shorten it.
+var PreviewValidationRecordPollInterval = 5 * time.Second
+
+// maxPreviewCertificateDeletes bounds the dead certificates one
+// DeleteDeadCertificates call deletes; the rest wait for the next call.
+const maxPreviewCertificateDeletes = 10
 
 // PreviewHostnames is what serves a Job's previews at their hostnames, shared
 // by its preview deploys. A nil *PreviewHostnames serves none.
@@ -89,6 +99,10 @@ type PreviewHostnames struct {
 	Answers func(ctx context.Context, url string) error
 	// Logs is the Job's log writer.
 	Logs io.Writer
+	// ValidationRecordWait is how long IssuedCertificate waits for ACM to show
+	// the DNS validation record of a PENDING_VALIDATION certificate (ACM adds
+	// it a few seconds after the request). Zero: no wait.
+	ValidationRecordWait time.Duration
 
 	mu      sync.Mutex
 	granted bool
@@ -156,7 +170,7 @@ func (h *PreviewHostnames) IssuedCertificate(ctx context.Context, domain string)
 		h.logf("Preview hostnames: could not build the ACM client (%s); previews keep their cloudfront.net URLs\n", err)
 		return ""
 	}
-	cert, err := ensurePreviewCertificate(ctx, client, domain)
+	cert, err := ensurePreviewCertificate(ctx, client, domain, h.ValidationRecordWait)
 	if err != nil {
 		h.logf("Preview hostnames: could not get the certificate for %s from ACM (%s); previews keep their cloudfront.net URLs\n", domain, err)
 		return ""
@@ -170,7 +184,14 @@ func (h *PreviewHostnames) IssuedCertificate(ctx context.Context, domain string)
 		h.mu.Unlock()
 		return cert.arn
 	}
-	h.reportValidation(domain, cert.validation)
+	if cert.recheckErr != nil {
+		h.logf("Preview hostnames: could not describe the certificate for %s again while waiting for its DNS validation record (%s)\n", domain, cert.recheckErr)
+	}
+	// Only a PENDING_VALIDATION certificate has a record to wait for: one that
+	// FAILED or timed out never shows it.
+	if cert.status == acmTypes.CertificateStatusPendingValidation {
+		h.reportValidation(domain, cert.validation)
+	}
 	h.logf("Preview hostnames: the certificate for %s isn't issued yet (%s); previews keep their cloudfront.net URLs\n", domain, previewCertificateStatusText(cert.status))
 	return ""
 }
@@ -219,12 +240,17 @@ type previewCertificate struct {
 	// validation is its DNS validation record while it is PENDING_VALIDATION
 	// and ACM shows one; else nil.
 	validation *acmTypes.ResourceRecord
+	// recheckErr is the error of a describe after the first one, which ended
+	// the wait for the validation record; else nil.
+	recheckErr error
 }
 
 // ensurePreviewCertificate is domain's certificate: one for exactly domain
 // that is ISSUED (preferred) or PENDING_VALIDATION, or else a new one
-// requested. One that FAILED or timed out isn't counted.
-func ensurePreviewCertificate(ctx context.Context, client PreviewACM, domain string) (previewCertificate, error) {
+// requested. One that FAILED or timed out isn't counted. While it is
+// PENDING_VALIDATION without a validation record, it is described again every
+// PreviewValidationRecordPollInterval for at most wait (zero: not at all).
+func ensurePreviewCertificate(ctx context.Context, client PreviewACM, domain string, wait time.Duration) (previewCertificate, error) {
 	pending := ""
 	var next *string
 	for {
@@ -274,13 +300,37 @@ func ensurePreviewCertificate(ctx context.Context, client PreviewACM, domain str
 	if err != nil {
 		return previewCertificate{}, fmt.Errorf("describe certificate: %w", err)
 	}
+	cert := describedPreviewCertificate(arn, described)
+	deadline := time.Now().Add(wait)
+	for cert.status == acmTypes.CertificateStatusPendingValidation && cert.validation == nil && time.Now().Before(deadline) {
+		timer := time.NewTimer(PreviewValidationRecordPollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return cert, nil
+		case <-timer.C:
+		}
+		described, err := client.DescribeCertificate(ctx, &acm.DescribeCertificateInput{CertificateArn: aws.String(arn)})
+		if err != nil {
+			// The certificate as the last successful describe had it.
+			cert.recheckErr = err
+			return cert, nil
+		}
+		cert = describedPreviewCertificate(arn, described)
+	}
+	return cert, nil
+}
+
+// describedPreviewCertificate is the certificate arn as described: its status
+// and, while it is PENDING_VALIDATION, its validation record once ACM shows one.
+func describedPreviewCertificate(arn string, described *acm.DescribeCertificateOutput) previewCertificate {
 	cert := previewCertificate{arn: arn}
 	if described == nil || described.Certificate == nil {
-		return cert, nil
+		return cert
 	}
 	cert.status = described.Certificate.Status
 	if cert.status != acmTypes.CertificateStatusPendingValidation {
-		return cert, nil
+		return cert
 	}
 	for _, o := range described.Certificate.DomainValidationOptions {
 		if r := o.ResourceRecord; r != nil && aws.ToString(r.Name) != "" && aws.ToString(r.Value) != "" {
@@ -288,13 +338,81 @@ func ensurePreviewCertificate(ctx context.Context, client PreviewACM, domain str
 			break
 		}
 	}
-	return cert, nil
+	return cert
+}
+
+// DeleteDeadCertificates deletes, of the certificates for exactly domain other
+// than keepARN, those ACM marked VALIDATION_TIMED_OUT or FAILED and that
+// nothing uses: at most maxPreviewCertificateDeletes per call. Each deletion
+// and failure is logged; nothing here fails the caller.
+func (h *PreviewHostnames) DeleteDeadCertificates(ctx context.Context, domain, keepARN string) {
+	if h == nil || domain == "" || h.ACM == nil || ctx.Err() != nil {
+		return
+	}
+	client, err := h.ACM(ctx)
+	if err != nil {
+		h.logf("Preview certificate for %s: could not list earlier certificates (%s)\n", domain, err)
+		return
+	}
+	var dead []string
+	var next *string
+	for {
+		out, err := client.ListCertificates(ctx, &acm.ListCertificatesInput{
+			CertificateStatuses: []acmTypes.CertificateStatus{acmTypes.CertificateStatusValidationTimedOut, acmTypes.CertificateStatusFailed},
+			NextToken:           next,
+		})
+		if err != nil {
+			h.logf("Preview certificate for %s: could not list earlier certificates (%s)\n", domain, err)
+			return
+		}
+		if out == nil {
+			break
+		}
+		for _, c := range out.CertificateSummaryList {
+			arn := aws.ToString(c.CertificateArn)
+			if aws.ToString(c.DomainName) == domain && arn != "" && arn != keepARN {
+				dead = append(dead, arn)
+			}
+		}
+		if aws.ToString(out.NextToken) == "" {
+			break
+		}
+		next = out.NextToken
+	}
+	deleted := 0
+	for _, arn := range dead {
+		if deleted >= maxPreviewCertificateDeletes || ctx.Err() != nil {
+			return
+		}
+		described, err := client.DescribeCertificate(ctx, &acm.DescribeCertificateInput{CertificateArn: aws.String(arn)})
+		if err != nil {
+			h.logf("Preview certificate for %s: could not delete the earlier certificate %s (%s)\n", domain, arn, err)
+			continue
+		}
+		if described == nil || described.Certificate == nil || len(described.Certificate.InUseBy) > 0 {
+			continue
+		}
+		status := described.Certificate.Status
+		if status != acmTypes.CertificateStatusValidationTimedOut && status != acmTypes.CertificateStatusFailed {
+			continue
+		}
+		if _, err := client.DeleteCertificate(ctx, &acm.DeleteCertificateInput{CertificateArn: aws.String(arn)}); err != nil {
+			h.logf("Preview certificate for %s: could not delete the earlier certificate %s (%s)\n", domain, arn, err)
+			continue
+		}
+		deleted++
+		h.logf("Preview certificate for %s: deleted the earlier certificate %s (%s)\n", domain, arn, status)
+	}
 }
 
 // reportValidation reports the validation record of domain's pending
 // certificate, its name and value as ACM gives them. Never logs the record.
 func (h *PreviewHostnames) reportValidation(domain string, record *acmTypes.ResourceRecord) {
-	if h.ReportCertificate == nil || record == nil {
+	if h.ReportCertificate == nil {
+		return
+	}
+	if record == nil {
+		h.logf("Preview hostnames: ACM hasn't shown the DNS validation record of the certificate for %s yet, so it wasn't reported; it is reported the next time the certificate is checked\n", domain)
 		return
 	}
 	written, err := h.ReportCertificate(domain, aws.ToString(record.Name), aws.ToString(record.Value))
@@ -303,6 +421,8 @@ func (h *PreviewHostnames) reportValidation(domain string, record *acmTypes.Reso
 		h.logf("Preview hostnames: could not report the validation record of the certificate for %s (%s)\n", domain, err)
 	case !written:
 		h.logf("Preview hostnames: deployment-server didn't write the validation record of the certificate for %s\n", domain)
+	default:
+		h.logf("Preview hostnames: deployment-server wrote the DNS validation record of the certificate for %s\n", domain)
 	}
 }
 

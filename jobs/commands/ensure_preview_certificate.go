@@ -16,6 +16,15 @@ import (
 // ensurePreviewCertificateTimeout bounds the Job's IAM grant and ACM calls.
 const ensurePreviewCertificateTimeout = 5 * time.Minute
 
+// ensurePreviewCertificateRecordWait is how long the Job waits for ACM to show
+// a pending certificate's DNS validation record, within
+// ensurePreviewCertificateTimeout with the grant, the list, the request and
+// the report.
+const ensurePreviewCertificateRecordWait = 2 * time.Minute
+
+// previewCertificateRecordWait is the wait the Job uses; tests shorten it.
+var previewCertificateRecordWait = ensurePreviewCertificateRecordWait
+
 // reportOrganizationPreviewCertificateRPC is
 // TaskPreviews.ReportOrganizationPreviewCertificateV1; tests replace it.
 var reportOrganizationPreviewCertificateRPC = func(organizationID string, args task_previews.ReportOrganizationPreviewCertificateArgsV1, timeout time.Duration) (bool, error) {
@@ -30,7 +39,11 @@ var reportOrganizationPreviewCertificateRPC = func(organizationID string, args t
 // creates the Job when the runner's controller first connects, so the
 // certificate is issued by the organization's first Task preview.
 //
-// It never waits for issuance and touches nothing but the ACM grant and ACM.
+// It never waits for issuance, but waits up to
+// ensurePreviewCertificateRecordWait for ACM to show a pending certificate's
+// validation record; once the certificate is issued it deletes the domain's
+// dead (VALIDATION_TIMED_OUT, FAILED) certificates. It touches nothing but
+// the ACM grant and ACM.
 // A certificate it couldn't reach is logged and the Job still succeeds: the
 // next Task Job asks for it again.
 type EnsurePreviewCertificate struct{}
@@ -61,11 +74,13 @@ func (e *EnsurePreviewCertificate) Run(parameters map[string]interface{}, logsWr
 			}
 			return reportOrganizationPreviewCertificateRPC(organizationID, args, reportPreviewCertificateTimeout)
 		},
-		Logs: logsWriter,
+		Logs:                 logsWriter,
+		ValidationRecordWait: previewCertificateRecordWait,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), ensurePreviewCertificateTimeout)
 	defer cancel()
 	if arn := hostnames.IssuedCertificate(ctx, domain); arn != "" {
+		hostnames.DeleteDeadCertificates(ctx, domain, arn)
 		io.WriteString(logsWriter, fmt.Sprintf("Preview certificate for %s: issued\n", domain))
 	} else {
 		io.WriteString(logsWriter, fmt.Sprintf("Preview certificate for %s: not issued yet (see the lines above); it is issued once its DNS validation record is in place, usually within 30 minutes\n", domain))
